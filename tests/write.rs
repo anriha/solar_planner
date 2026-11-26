@@ -316,9 +316,12 @@ fn real_map_numbers_and_options_roundtrip() {
                     assert_eq!(off_raw & !*mask, current & !*mask);
                     assert_eq!(on_raw & *mask, *on);
                     assert_eq!(off_raw & *mask, *off);
+                    // A masked switch decodes to the masked raw value, which is
+                    // the constraint's `on` code - not necessarily 1 (reg 228's
+                    // beep is bits 2-3: on = 0x0C, off = 0x08).
                     assert_eq!(
                         decode_field(&Field::from(c), &[on_raw]).unwrap(),
-                        solar_controller::decode::Value::Number(1.0)
+                        solar_controller::decode::Value::Number(f64::from(*on))
                     );
                 }
             },

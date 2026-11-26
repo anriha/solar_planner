@@ -228,6 +228,17 @@ controls = [
   { name = "gen_off_soc", address = 135, encoding = { type = "u16" }, unit = "%", writable = true, constraint = { type = "number", min = 0, max = 100 } },                        # readback 95 2026-09-28 (sunsynk)
   { name = "gen_on_soc", address = 137, encoding = { type = "u16" }, unit = "%", writable = true, constraint = { type = "number", min = 0, max = 100 } },                         # readback 100 2026-09-28 (sunsynk)
 
+  # ---------------------------------------- comm board / LCD settings
+  # 228 Comm board setting function (official 3-phase protocol V100, p20/47):
+  # bit0-1 time sync, bit2-3 beep, bit4-5 AM/PM, bit6-7 auto dim, every field
+  # coded 00/01 no work, 10 disable, 11 enable. Live 2026-11-26: 0x0EEB ->
+  # time sync 11 enabled, beep 10 disabled, AM/PM 10 disabled, auto dim 11
+  # enabled. Not in Developer089's map; kellerza models it as a 4-state
+  # select. The two "no work" codes are unused here, so this is a switch: a
+  # field holding 00/01 reads as unknown in HA instead of a plausible lie.
+  # Bitmask write is read-modify-write, so the neighbouring fields survive.
+  { name = "beep", address = 228, encoding = { type = "u16" }, writable = true, constraint = { type = "switch", on = 0x0C, off = 0x08, bitmask = 0x0C } },
+
   # -------------------------------------- time-of-use slots (6 programs)
   # 146 Time-Of-Use flags (official 3-phase protocol: "Time of Use Selling
   # enabled", bit0 master enable, bits1-7 Mon..Sun, bit8 work-mode-3 for the

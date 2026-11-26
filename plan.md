@@ -68,8 +68,8 @@
 7. **The Pi's journal is made persistent.** `Storage=auto` is already set, but `/var/log/journal/<machine-id>` never existed and `konazumi` is not in `systemd-journal`, so the incident left no Pi-side trace at all. Recipe in `systemd/README.md`.
 8. **Map counts corrected in the plan.** Was: 84 sensors / 46 controls in the Files block and
    90/64 in Task 1.3; now **90 sensors / 65 controls**, measured from the parsed TOML (all 90
-   sensors enabled, all 65 controls `writable = true`, none disabled). The control count grew with
-   `tou_enabled` (2026-11-04).
+   sensors enabled, all controls `writable = true`, none disabled). The control count grew with
+   `tou_enabled` (2026-11-04) and `beep` @228 (2026-11-26; now 66).
 9. **Efficiency model = the four measured paths, PV on the DC side** (supersedes "three
    directional curves" in Phase 3a item 7). `pv_to_battery` 94.7 / 94.3 / 92.8 / **87.0** % across
    5–9 / 3–5 / 1.5–3 / <1.5 kW, `pv_to_grid` 96–98 %, `battery_to_grid` 96.9 / 96.0 / 93.9 %
@@ -104,7 +104,7 @@
 - **serde `deny_unknown_fields` does NOT fire inside internally-tagged enum variants** (verified live: `base_word` on a u16 entry was silently dropped). Fixed via deny-strict raw mirrors (`RawEncoding`, `RawConstraint`) + `deserialize_with` conversions that enforce field combinations and reject cross-kind fields. Bonus: errors carry TOML span positions. If a new tagged enum is ever added to the schema, it needs the same treatment.
 - **`#[serde(default)]` on `f64` yields 0.0, not 1.0** — scale uses `default = "unit"`.
 - **crane's `cleanCargoSource` drops `maps/`** — `include_str!("../maps/...")` breaks under `nix build`. The flake `src` filter must be widened when the cross-build is wired up. (Local `cargo` builds are unaffected.)
-- **Block reads:** measured span layout from `plan_spans` @ MERGE_GAP=8: **12 FC03 spans** — (3–7) (20–21) (80) (99–162) (163–191) (209–220) (340) (500) (514–541) (555–558) (586–649) (650–679) — sensors ∪ control read-backs, gaps ≤8 dead regs bridged (99–162 and 163–191 are one 93-reg run chunked 64+29; without bridging it's 37 requests). 586–679 is 94 regs → chunked **≤64 regs per request**. Timing at 9600 8N1: ~1.15 ms/char, a 64-reg round-trip ≈ 200 ms incl. turnaround → 12 blocks ≈ 2–3 s per cycle. Fits the 5 s interval; don't go below 5 s without re-measuring.
+- **Block reads:** measured span layout from `plan_spans` @ MERGE_GAP=8: **12 FC03 spans** — (3–7) (20–21) (80) (99–162) (163–191) (209–228) (340) (500) (514–541) (555–558) (586–649) (650–679) — sensors ∪ control read-backs, gaps ≤8 dead regs bridged (99–162 and 163–191 are one 93-reg run chunked 64+29; without bridging it's 37 requests). 586–679 is 94 regs → chunked **≤64 regs per request**. Timing at 9600 8N1: ~1.15 ms/char, a 64-reg round-trip ≈ 200 ms incl. turnaround → 12 blocks ≈ 2–3 s per cycle. Fits the 5 s interval; don't go below 5 s without re-measuring.
 - **kameo `ask` flattens `Result` replies:** with `type Reply = Result<T, E>` you get `Result<T, SendError<M, E>>` — the handler's error arrives as `SendError::HandlerError(e)`, no nested match.
 - **axum `WebSocket::recv` exists only pre-split**; after `split()` use `StreamExt::next` / `SinkExt::send`.
 - **`std::time::Instant`/`SystemTime` panic on `wasm32-unknown-unknown`** (`library/std/src/sys/time/unsupported.rs`). The browser page comes up **completely blank** — no error on the page, only a console panic — because the viewer panics before its first frame. Use the `web-time` crate (same API over `performance.now()`) behind a target cfg; this cost a deploy to find.
@@ -158,7 +158,7 @@ Was: udev symlink `/dev/ttyRS485` for the CH340 USB dongle. Now: inverter connec
 ### Task 1.1: Wiring + link check — DONE 2026-09-27 (mbpoll reads OK, slave mode confirmed)
 ### Task 1.2: Smoke test identity — **DONE 2026-09-27** (mbpoll first, then Rust `probe` reproduced SN 2605096069 on the Pi — first Rust↔hardware contact; tokio-modbus risk #6 retired for reads)
 ### Task 1.3: Register map file — **DONE**
-`maps/sun_3ph_hybrid.toml`: 90 sensors, 65 controls. Every entry cross-checked against Developer089 + sunsynk and anchored to hardware captures (see comments inline). Notables:
+`maps/sun_3ph_hybrid.toml`: 90 sensors, 66 controls (66th: `beep` @228, 2026-11-26). Every entry cross-checked against Developer089 + sunsynk and anchored to hardware captures (see comments inline). Notables:
 - `base_word = "low"` on all 32-bit entries (hardware-verified twice).
 - `serial_number` str/5 words @3; `rated_power` u32 @20; faults 555–558 raw; BMS mirror 210–220; battery-2 block included.
 - Controls incl. TOU 148–177, SOC thresholds 115–117, current limits 108/109 (max 240 per live readback), grid protection 185/186 (widened, semantics unverified).
@@ -236,7 +236,7 @@ Coupling test: synthesize a full register image over the real map (zeros, first 
 
 ```
 Cargo.toml  flake.nix  justfile  config.example.toml
-maps/sun_3ph_hybrid.toml       # register map — DONE, 90 sensors / 65 controls
+maps/sun_3ph_hybrid.toml       # register map — DONE, 90 sensors / 66 controls
 src/main.rs                    # CLI: probe | run | dump (global -c/-p/-s/-b flags)
 src/lib.rs
 src/map.rs                     # types + strict loader + validate — DONE
