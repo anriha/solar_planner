@@ -26,6 +26,7 @@ use crate::planner::forecast::PvSource;
 use crate::planner::governor::{self, GovernorParams};
 use crate::planner::horizon::{HorizonActor, HorizonError, HorizonParams};
 use crate::planner::price::PriceSource;
+use crate::planner::reserve;
 use crate::planner::{
     Action, BOOTSTRAP_TERMINAL_CZK_PER_KWH, CAPACITY_KWH, EfficiencyCurve, Params, Plan, PlanError,
     Problem, TerminalValue, solve,
@@ -96,6 +97,7 @@ pub fn device_params(directives: &Directives, terminal: TerminalValue) -> Params
         soc_ceiling: directives.soc_ceiling.get() / 100.0,
         energy_step_kwh: DcKwh::new(directives.energy_step_kwh),
         action_step_kw: AcKw::new(directives.action_step_kw),
+        reserve_headroom_kwh: DcKwh::new(directives.reserve_headroom_kwh),
         terminal,
     }
 }
@@ -128,21 +130,14 @@ pub fn actuator_params(directives: &Directives) -> ActuatorParams {
     }
 }
 
-/// The governor's slice of policy: the band it enforces on the measured SOC and the
-/// forecast-timed headroom reserve. Device facts (capacity) are constants; the depth is a
-/// directive retunable from HA; the window is derived from the plan's forecast PV timing
-/// ([`governor::reserve_window`]), not a knob.
-pub fn governor_params(
-    directives: &Directives,
-    reserve_window: Option<(i64, i64)>,
-) -> GovernorParams {
+/// The governor's slice of policy: the ceiling it enforces on the measured SOC.
+///
+/// The headroom reserve is not here. It is a deadline in the DP (`params::reserve_headroom_kwh`
+/// plus [`crate::planner::reserve::boundary`]), because opening headroom is a sale the solver
+/// schedules against prices and a per-tick rule cannot.
+pub fn governor_params(directives: &Directives) -> GovernorParams {
     GovernorParams {
-        soc_floor_pct: directives.soc_floor.get(),
         soc_ceiling_pct: directives.soc_ceiling.get(),
-        capacity_kwh: CAPACITY_KWH,
-        battery_discharge_kw: directives.battery_discharge_kw,
-        reserve_headroom_kwh: directives.reserve_headroom_kwh,
-        reserve_window,
     }
 }
 
@@ -185,6 +180,10 @@ pub struct PlannerActor<P: PriceSource, F: PvSource> {
     /// True while the previous cycle was allowed to write. A true→false transition is a
     /// deliberate stop and disarms.
     armed: bool,
+    /// True while the reserve boundary is armed in the solve. Transition-only logging: a
+    /// boundary that lapses because the priced horizon stops before the next PV window is a
+    /// silent hole in the invariant, so it says so once.
+    reserve_armed: bool,
 }
 
 impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
@@ -201,6 +200,7 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
             bus,
             last_plan_at: None,
             armed: false,
+            reserve_armed: false,
         }
     }
 
@@ -284,37 +284,20 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
         soc_pct: f64,
     ) -> bool {
         let params = actuator_params(directives);
-        // The governor enforces the band on the measured SOC, independent of the plan's
+        // The governor enforces the ceiling on the measured SOC, independent of the plan's
         // forecast-driven intent. A planned sell already drains the pack, so it is allowed;
-        // a hold or buy at the ceiling is replaced by a spill, and a reserve window opens
-        // headroom ahead of a peak. The published plan stays the solved intent; the override
-        // is logged here and belongs in the ledger (board-aru) as a plan-vs-actual deviation.
+        // a hold or buy at the ceiling is replaced by a spill. The published plan stays the
+        // solved intent; the override is logged here and belongs in the ledger (board-aru) as
+        // a plan-vs-actual deviation. Headroom is not the governor's business any more: it is
+        // a boundary in the solve, so the sale that opens it was priced before the deadline.
         let plan_selling = matches!(
             plan.steps.first().map(|step| step.action),
             Some(Action::Export { kw }) if kw.get() > 0.0
         );
-        // The reserve window is the forecast's solar day for `now`, read from the plan's PV
-        // timing; the spill itself stays measured-state and forecast-agnostic.
-        let reserve_window = governor::reserve_window(&plan.steps, now);
-        let desired = match governor::decide(
-            soc_pct,
-            plan_selling,
-            now,
-            &governor_params(directives, reserve_window),
-        ) {
+        let desired = match governor::decide(soc_pct, plan_selling, &governor_params(directives)) {
             governor::Govern::Spill => {
                 eprintln!("[governor] SOC {soc_pct:.1}% at ceiling; spill (hold + export surplus)");
                 actuator::spill_desired(now, &params)
-            }
-            governor::Govern::ReserveSell { kw } => {
-                eprintln!(
-                    "[governor] SOC {soc_pct:.1}% above reserve target; pre-peak discharge {kw:.1} kW"
-                );
-                let mut governed = plan.clone();
-                if let Some(step) = governed.steps.first_mut() {
-                    step.action = Action::Export { kw: AcKw::new(kw) };
-                }
-                actuator::desired(&governed, now, &params)
             }
             governor::Govern::FollowPlan => actuator::desired(plan, now, &params),
         };
@@ -437,11 +420,38 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
             &directives,
             self.horizon.terminal().unwrap_or_else(bootstrap_terminal),
         );
+        // The headroom deadline comes from the forecast's own timing, so it is computed here
+        // rather than in the solver: the solver gets one instant and one energy bound.
+        let initial_energy_kwh = params.capacity_kwh * signals.soc_fraction();
+        let reserve = reserve::boundary(&slots, now, initial_energy_kwh, &params);
+        if reserve.is_some() != self.reserve_armed && !params.reserve_headroom_kwh.is_zero() {
+            match &reserve {
+                Some(boundary) => {
+                    let zone =
+                        crate::planner::price::prague().expect("the Prague zone is compiled in");
+                    let by = jiff::Timestamp::from_second(boundary.deadline)
+                        .expect("planner timestamps are in range")
+                        .to_zoned(zone);
+                    eprintln!(
+                        "[planner] reserve armed: {:.1} kWh or less by {:02}:{:02} ({:.1} kWh of headroom)",
+                        boundary.max_energy_kwh,
+                        by.hour(),
+                        by.minute(),
+                        params.reserve_headroom_kwh
+                    )
+                }
+                None => eprintln!(
+                    "[planner] reserve configured but no unopened PV window inside the horizon; not armed"
+                ),
+            }
+            self.reserve_armed = reserve.is_some();
+        }
         let problem = Problem {
             slots,
-            initial_energy_kwh: params.capacity_kwh * signals.soc_fraction(),
+            initial_energy_kwh,
             now,
             params,
+            reserve,
         };
         let plan = solve(&problem)?;
 
@@ -458,7 +468,13 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
         // actuator off is an instruction to stop, so it disarms on the transition.
         if writes_allowed(&directives, payload.link_ok) {
             self.armed = self
-                .apply(&plan, &payload.values, &directives, now, signals.soc_fraction() * 100.0)
+                .apply(
+                    &plan,
+                    &payload.values,
+                    &directives,
+                    now,
+                    signals.soc_fraction() * 100.0,
+                )
                 .await;
         } else {
             if self.armed && payload.link_ok {

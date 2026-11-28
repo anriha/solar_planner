@@ -305,13 +305,15 @@ pub struct Directives {
     pub energy_step_kwh: f64,
     /// Action-grid resolution the DP chooses from, kW.
     pub action_step_kw: f64,
-    /// Standing headroom to hold under the ceiling through the solar window, kWh. The
-    /// governor discharges toward `soc_ceiling − reserve` so a peak the forecast missed still
-    /// finds room to absorb its above-cap PV. The window is not a knob: it is derived from the
-    /// PV forecast's timing for the current day (see `governor::reserve_window`). 0 disables
-    /// the reserve (the November default: saturation is occasional, and the DP's dynamic
-    /// curtailment shadow price handles predicted peaks). Deepen it in summer when every day
-    /// saturates. `serde(default)` for old files.
+    /// DC energy to keep free under the ceiling when the next PV window opens, kWh.
+    ///
+    /// A **deadline on the plan**, not a control law: the solver treats
+    /// `capacity · soc_ceiling − reserve` as a forbidden state at the first MTU of the next
+    /// window (`planner::reserve::boundary`) and is free to reach it however it likes before
+    /// then, so the sale lands in the best-priced MTU of the interval instead of in whichever
+    /// tick noticed the excess. 0 disables it (the November default: saturation is occasional
+    /// and the DP's curtailment shadow price handles predicted peaks); deepen it in summer
+    /// when every day saturates. `serde(default)` for old files.
     #[serde(default)]
     pub reserve_headroom_kwh: f64,
     /// The four conversion paths the DP prices. Each is a list of editable

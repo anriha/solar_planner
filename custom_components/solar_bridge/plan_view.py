@@ -28,6 +28,7 @@ REASON_TEXT = {
     "pv_cannot_be_stored": "PV cannot be stored",
     "buy_below_future_value": "buy below future value",
     "hold_for_later": "holding for a better price",
+    "reserve_headroom": "opening headroom for the next solar window",
     "idle": "nothing to trade",
 }
 

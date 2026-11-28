@@ -301,6 +301,9 @@ fn every_reason_kind_matches_its_wire_tag_and_describes_itself() {
             marginal: CzkPerKwh::new(5.32),
             best_later_price: CzkPerKwh::new(8.4),
         },
+        Reason::ReserveHeadroom {
+            over_kwh: DcKwh::new(3.4),
+        },
         Reason::Idle,
     ];
     for reason in reasons {

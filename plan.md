@@ -98,6 +98,39 @@
    calendar's event summary keeps the command while its description shows the meter.
    `net / |ac_kwh|` is then the price actually achieved in both directions.
 
+## Decisions log (2026-11-28 session)
+
+1. **The headroom reserve is a boundary in the DP, not a governor arm.** The governor's
+   `ReserveSell` sold at the pack's rated power the moment the measured SOC sat above
+   `ceiling − reserve` inside the forecast's solar window — a stateless rule for what is a
+   stock with a deadline. It limit-cycled: measured 2026-11-28, 31 one-minute `selling_first`
+   bursts (8.25 kW, `max_sell_power` 8250) between 13:30 and 15:31, 4.27 kWh sold at
+   4.4 CZK/kWh, to reopen 0.2 kWh of headroom that the plan's own hold refilled between
+   bursts. The DP's terminal value was ~8 CZK/kWh and the best price anywhere in the next
+   30 h was 5.74, so no hour of the horizon justified the sale.
+2. **The invariant is one instant: at the start of the next PV window the pack is at or
+   below `capacity · soc_ceiling − reserve_headroom_kwh`.** `planner::reserve` derives the
+   deadline from the forecast's own timing (the first MTU of the next window, ≥5 % of that
+   day's peak, that has not already opened) and `build_value_table` clamps that one row: every
+   level above the target is infeasible there, and because the rows are built backward the
+   clamp reaches every earlier MTU. The DP then satisfies it however it likes in
+   `[now, deadline)`, which is what puts the sale in the best-priced MTU instead of in the
+   tick that noticed the excess.
+3. **Cap, not equality, and no purchase.** A pack below the target at the deadline is a
+   satisfied boundary; buying to reach it would pay for headroom nothing needs. The target is
+   raised when the horizon cannot shed the configured amount in time, and snapped **down** onto
+   the energy grid so the headroom is never smaller than the directive asks for.
+4. **The boundary sale explains itself.** `Reason::ReserveHeadroom` is reported while the plan
+   drains the buffer, so the calendar says "reserve: 3.4 kWh of headroom before the next PV
+   window" instead of "sell 6.00 > stored 1.10", which would explain the arithmetic of a
+   clamped row and not the decision. `ValueTable::marginal` reads its forward difference up to
+   the target for the same reason: at the boundary the marginal is a real price, never the
+   −10¹² infeasibility penalty.
+5. **`governor` keeps only the measured ceiling spill.** Half a percent below the ceiling it
+   holds the pack and lets PV surplus leave; that decision is genuinely instantaneous, needs
+   no price, and has real hysteresis. Its reserve arm, window and three `GovernorParams`
+   fields are gone.
+
 ## Engineering gotchas discovered (do not re-learn these)
 
 - **TOML integer keys don't deserialize into `BTreeMap<u16, _>`** ("invalid type: string, expected u16" — TOML keys are strings by spec). Options are therefore **arrays of `{ value, label }`** (`EnumOptions`). Same shape on the JSON meta.

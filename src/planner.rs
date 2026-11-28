@@ -47,6 +47,7 @@ pub mod forecast;
 pub mod governor;
 pub mod horizon;
 pub mod price;
+pub mod reserve;
 
 /// The pack's nameplate capacity: reg 102 = 628 Ah at ~51.2 V.
 ///
@@ -436,6 +437,12 @@ pub struct Params {
     pub energy_step_kwh: DcKwh,
     /// Power-grid resolution in kW.
     pub action_step_kw: AcKw,
+    /// DC energy kept free at the start of the next PV window ([`Reserve`]).
+    ///
+    /// Not a control law: the solver treats the target as infeasible territory at the deadline
+    /// and is free to reach it however it likes before then, which is what lets the sale land
+    /// in the best-priced MTU of the interval. 0 disables the reserve.
+    pub reserve_headroom_kwh: DcKwh,
     pub terminal: TerminalValue,
 }
 
@@ -450,6 +457,22 @@ pub struct Problem {
     /// Unix seconds the measurement was taken.
     pub now: i64,
     pub params: Params,
+    /// The headroom deadline, when the reserve is on and the horizon reaches it
+    /// ([`reserve::boundary`]).
+    pub reserve: Option<Reserve>,
+}
+
+/// The one instant the pack must be at or below a level, and that level.
+///
+/// `max_energy_kwh` is a *state* bound, not an action: `solve` forbids the state above it at
+/// `deadline` and leaves every MTU before it free, so the cheapest compliant path wins. The
+/// value is already raised when the horizon cannot shed the configured amount in time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reserve {
+    /// Unix seconds when the next PV window opens.
+    pub deadline: i64,
+    /// Energy the pack may hold at that instant, kWh DC.
+    pub max_energy_kwh: DcKwh,
 }
 
 /// DM: the plan and why.
@@ -473,6 +496,9 @@ pub enum Reason {
         marginal: CzkPerKwh,
         best_later_price: CzkPerKwh,
     },
+    /// Selling the energy above the reserve target to open headroom before the next PV
+    /// window ([`Reserve`]) — the deadline, not the price, is why this MTU sells.
+    ReserveHeadroom { over_kwh: DcKwh },
     /// Nothing to trade this MTU.
     Idle,
 }
@@ -489,6 +515,7 @@ impl Reason {
             Reason::PvCannotBeStored { .. } => "pv_cannot_be_stored",
             Reason::BuyBelowFutureValue { .. } => "buy_below_future_value",
             Reason::HoldForLater { .. } => "hold_for_later",
+            Reason::ReserveHeadroom { .. } => "reserve_headroom",
             Reason::Idle => "idle",
         }
     }
@@ -514,6 +541,10 @@ impl Reason {
             } => format!(
                 "hold: stored {:.2}, best later {:.2} CZK/kWh",
                 marginal, best_later_price
+            ),
+            Reason::ReserveHeadroom { over_kwh } => format!(
+                "reserve: {:.1} kWh of headroom before the next PV window",
+                over_kwh
             ),
             Reason::Idle => "idle".to_string(),
         }
@@ -583,7 +614,16 @@ pub struct ValueTable {
     rows: Vec<Vec<Czk>>,
     /// Uniform spacing of the normal band, used by [`ValueTable::marginal`].
     step: DcKwh,
+    /// The reserve boundary: the row it clamps and the highest level that row still allows.
+    /// Kept beside the rows so [`ValueTable::marginal`] can report a real price instead of
+    /// the infeasibility penalty.
+    boundary: Option<(usize, usize)>,
 }
+
+/// What a state above the reserve target is worth at the deadline: nothing, minus enough to
+/// outweigh any real money. Finite on purpose — `−∞` through the interpolation in
+/// [`value_at`] would make `(−∞)·0` a NaN.
+const INFEASIBLE_CZK: f64 = -1e12;
 
 impl ValueTable {
     pub fn levels(&self) -> &[DcKwh] {
@@ -600,6 +640,10 @@ impl ValueTable {
     /// difference, because the backward one degenerates at the floor: `E - dE` is off the
     /// grid there and clamps to `E`. At the ceiling this correctly reads zero — nothing
     /// more can be stored.
+    ///
+    /// At the reserve boundary the difference stops at the target level: one more kWh there
+    /// is not storable, and reading it across the infeasibility penalty would report a price
+    /// of −10¹² instead of the value of the headroom.
     pub fn marginal(&self, index: usize, energy_kwh: DcKwh) -> CzkPerKwh {
         let next = index + 1;
         if next >= self.rows.len() || self.levels.len() < 2 {
@@ -609,9 +653,18 @@ impl ValueTable {
         if step <= DcKwh::ZERO {
             return CzkPerKwh::ZERO;
         }
-        let ahead = value_at(&self.rows[next], &self.levels, energy_kwh + step);
+        let ahead_energy = match self.boundary {
+            Some((row, allowed)) if row == next && energy_kwh + step > self.levels[allowed] => {
+                self.levels[allowed]
+            }
+            _ => energy_kwh + step,
+        };
+        if ahead_energy <= energy_kwh {
+            return CzkPerKwh::ZERO;
+        }
+        let ahead = value_at(&self.rows[next], &self.levels, ahead_energy);
         let here = value_at(&self.rows[next], &self.levels, energy_kwh);
-        CzkPerKwh::new((ahead - here).get() / step.get())
+        CzkPerKwh::new((ahead - here).get() / (ahead_energy - energy_kwh).get())
     }
 }
 
@@ -658,7 +711,8 @@ fn salvage_energy(level: DcKwh, params: &Params) -> AcKwh {
 /// store and sell at that best upcoming price. The per-energy marginal value is deliberately
 /// *not* used: it reads zero at the ceiling, exactly where the shadow price must still bite.
 fn money(slot: &Slot, flow: &Flow, curtailment_price: CzkPerKwh) -> Czk {
-    slot.price_sell * flow.ac_out_kwh - slot.price_buy * flow.ac_in_kwh
+    slot.price_sell * flow.ac_out_kwh
+        - slot.price_buy * flow.ac_in_kwh
         - curtailment_price * flow.curtailed_kwh
 }
 
@@ -789,6 +843,21 @@ pub fn build_value_table(problem: &Problem) -> Result<ValueTable, PlanError> {
     let actions = action_set(params);
     let horizon = problem.slots.len();
 
+    // The reserve boundary: one row, clamped. Every level above the target is infeasible
+    // there, and because the rows are built backward the clamp propagates into every earlier
+    // MTU — which is exactly "the pack is at or below the target by the deadline, however the
+    // plan gets there". The row is the first MTU starting at the deadline; index 0 is the MTU
+    // the clock is already inside, whose state cannot be priced, and beyond the horizon there
+    // is nothing to clamp.
+    let boundary_row = problem.reserve.and_then(|reserve| {
+        problem
+            .slots
+            .iter()
+            .position(|slot| slot.mtu.start >= reserve.deadline)
+            .filter(|index| *index >= 1 && *index <= horizon)
+            .map(|index| (index, allowed_level(&levels, reserve.max_energy_kwh)))
+    });
+
     let mut rows: Vec<Vec<Czk>> = vec![Vec::new(); horizon + 1];
     rows[horizon] = levels
         .iter()
@@ -835,9 +904,30 @@ pub fn build_value_table(problem: &Problem) -> Result<ValueTable, PlanError> {
         }
 
         rows[index] = row;
+
+        if let Some((row, allowed)) = boundary_row
+            && row == index
+        {
+            for value in rows[index].iter_mut().skip(allowed + 1) {
+                *value = Czk::new(INFEASIBLE_CZK);
+            }
+        }
     }
 
-    Ok(ValueTable { levels, rows, step })
+    Ok(ValueTable {
+        levels,
+        rows,
+        step,
+        boundary: boundary_row,
+    })
+}
+
+/// Index of the highest level at or below `target`. The target is snapped **down** so the
+/// headroom is never smaller than the directive asks for.
+fn allowed_level(levels: &[DcKwh], target: DcKwh) -> usize {
+    levels
+        .partition_point(|level| *level <= target)
+        .saturating_sub(1)
 }
 
 /// The part of MTU `index` that is still ahead of `problem.now`. Only the first MTU can be
@@ -947,6 +1037,7 @@ pub fn solve(problem: &Problem) -> Result<Plan, PlanError> {
                 marginal,
                 &problem.slots[index + 1..],
                 params,
+                problem.reserve.as_ref(),
             ),
         });
 
@@ -975,7 +1066,20 @@ fn explain(
     marginal: CzkPerKwh,
     later: &[Slot],
     params: &Params,
+    reserve: Option<&Reserve>,
 ) -> Reason {
+    // A sale that drains the reserve buffer is the deadline talking, not the price: the
+    // marginal there is bounded by the boundary, so "sell 5.43 > stored 1.10" would explain
+    // the arithmetic and not the decision.
+    if let (Action::Export { kw }, Some(reserve)) = (action, reserve)
+        && kw > AcKw::ZERO
+        && energy > reserve.max_energy_kwh
+    {
+        return Reason::ReserveHeadroom {
+            over_kwh: energy - reserve.max_energy_kwh,
+        };
+    }
+
     let ceiling = params.capacity_kwh * params.soc_ceiling;
     match action {
         Action::Import { kw } if kw > AcKw::ZERO => Reason::BuyBelowFutureValue {
@@ -1182,12 +1286,10 @@ pub fn next_energy_hours(
     // action's export, the pack's discharge and the import have taken their share — the
     // above-cap surplus a full pack cannot store. This is the waste the curtailment price
     // charges, so the DP opens headroom ahead of a peak rather than letting it vanish.
-    let other_ac = (pv_to_load
-        + pv_export
-        + params.battery_to_grid.through(from_pack)
-        + from_import
-        - slot.load_kw)
-        .max(AcKw::ZERO);
+    let other_ac =
+        (pv_to_load + pv_export + params.battery_to_grid.through(from_pack) + from_import
+            - slot.load_kw)
+            .max(AcKw::ZERO);
     let overflow_room = (params.max_power_kw - other_ac).max(AcKw::ZERO);
     let curtailed_kw = match action {
         Action::Import { .. } => spill_ac,
@@ -1240,6 +1342,7 @@ mod tests {
             soc_ceiling: 0.80,
             energy_step_kwh: DcKwh::new(0.32),
             action_step_kw: AcKw::new(1.2),
+            reserve_headroom_kwh: DcKwh::ZERO,
             terminal: TerminalValue {
                 czk_per_kwh: CzkPerKwh::new(7.974),
             },
@@ -1285,6 +1388,7 @@ mod tests {
             initial_energy_kwh,
             now,
             params,
+            reserve: None,
         }
     }
 
@@ -1410,6 +1514,207 @@ mod tests {
         assert!(
             above.steps[0].energy_after_kwh < DcKwh::new(28.8),
             "the plan started from the ceiling instead of the measured energy"
+        );
+    }
+
+    // The reserve boundary: one instant, one energy bound, priced by the DP.
+    /// Six hourly MTUs with the given sell prices, no PV, no load, and a buy price high
+    /// enough that no test can hide an import behind an arbitrage.
+    fn days(prices: &[f64]) -> Vec<Slot> {
+        prices
+            .iter()
+            .enumerate()
+            .map(|(i, &price_sell)| Slot {
+                mtu: Mtu {
+                    start: T0 + i as i64 * HOUR,
+                    hours: Hours::new(1.0),
+                },
+                price_sell: CzkPerKwh::new(price_sell),
+                price_buy: CzkPerKwh::new(20.0),
+                pv_kw: DcKw::ZERO,
+                load_kw: AcKw::ZERO,
+            })
+            .collect()
+    }
+
+    fn reserved(
+        slots: Vec<Slot>,
+        initial_soc: f64,
+        params: Params,
+        deadline: i64,
+        target: DcKwh,
+    ) -> Problem {
+        let mut problem = problem(slots, initial_soc, params);
+        problem.reserve = Some(Reserve {
+            deadline,
+            max_energy_kwh: target,
+        });
+        problem
+    }
+
+    fn reserve_params(kwh: f64) -> Params {
+        let mut params = params();
+        params.reserve_headroom_kwh = DcKwh::new(kwh);
+        params
+    }
+
+    #[test]
+    fn without_a_boundary_the_pack_is_held() {
+        // 3.0 CZK before the horizon and 6.0 at one slot: both below the terminal 7.974, so
+        // the plan banks the energy. This is the control for the tests below.
+        let plan = solve(&problem(
+            days(&[3.0, 6.0, 5.0, 5.0, 5.0, 5.0]),
+            0.75,
+            params(),
+        ))
+        .expect("solve");
+
+        assert!(
+            export_levels(&plan).is_empty(),
+            "sold without a boundary: {:?}",
+            plan.steps
+                .iter()
+                .map(|step| step.action)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_boundary_sells_the_buffer_in_the_best_mtu_before_the_deadline() {
+        // 75 % = 24.0 kWh against a 20.6 kWh target: 3.4 kWh must leave before 03:00, and the
+        // level grid puts the first reachable level at 20.48. The best price before the
+        // deadline is slot 1 (6.0), so that is where the sale belongs — not the cheapest slot
+        // and not the one the clock happens to be in.
+        let plan = solve(&reserved(
+            days(&[3.0, 6.0, 5.0, 5.0, 5.0, 5.0]),
+            0.75,
+            reserve_params(5.0),
+            T0 + 3 * HOUR,
+            DcKwh::new(20.6),
+        ))
+        .expect("solve");
+
+        assert!(
+            matches!(plan.steps[0].action, Action::Idle),
+            "sold before the best price: {:?}",
+            plan.steps[0].action
+        );
+        assert!(
+            matches!(plan.steps[1].action, Action::Export { .. }),
+            "did not sell in the best MTU before the deadline: {:?}",
+            plan.steps[1].action
+        );
+        assert!(
+            plan.steps[2].energy_after_kwh <= DcKwh::new(20.48) + DcKwh::new(1e-9),
+            "the boundary was not met: {} kWh",
+            plan.steps[2].energy_after_kwh
+        );
+        // The action ladder sells in 1.2 kW rungs, so the compliant landing is 3.6 kW out
+        // (20.4 kWh) rather than the 3.4 kWh the target alone asks for.
+        let shed = plan.steps[1].battery_out_kwh;
+        assert!(
+            shed >= DcKwh::new(3.4) && shed <= DcKwh::new(4.0),
+            "shed {shed} kWh, not the minimum the boundary needs"
+        );
+        assert_eq!(
+            plan.steps[1].reason.kind(),
+            "reserve_headroom",
+            "the sale says the price decided it: {}",
+            plan.steps[1].reason.describe()
+        );
+    }
+
+    #[test]
+    fn the_boundary_can_be_met_by_not_charging_instead() {
+        // PV all afternoon at 6 kW and a boundary on the last slot: the DP may either sell
+        // what it stored or refuse to store it, and the cheaper of the two wins. With the
+        // terminal above every price it stores and then sells the surplus.
+        let mut slots = days(&[3.0, 3.0, 3.0, 3.0, 3.0, 3.0]);
+        for slot in &mut slots[..3] {
+            slot.pv_kw = DcKw::new(6.0);
+        }
+        let plan = solve(&reserved(
+            slots,
+            0.50,
+            reserve_params(5.0),
+            T0 + 4 * HOUR,
+            DcKwh::new(20.6),
+        ))
+        .expect("solve");
+
+        assert!(
+            plan.steps[3].energy_after_kwh <= DcKwh::new(20.48) + DcKwh::new(1e-9),
+            "the boundary was not met with PV to spare: {} kWh",
+            plan.steps[3].energy_after_kwh
+        );
+    }
+
+    #[test]
+    fn the_boundary_never_buys_its_way_to_the_target() {
+        // A pack below the target is a satisfied boundary: buying to reach it would pay for
+        // headroom nothing needs.
+        let plan = solve(&reserved(
+            days(&[9.0, 9.0, 9.0, 9.0, 9.0, 9.0]),
+            0.50,
+            reserve_params(5.0),
+            T0 + 3 * HOUR,
+            DcKwh::new(20.6),
+        ))
+        .expect("solve");
+
+        assert!(
+            !plan
+                .steps
+                .iter()
+                .any(|step| matches!(step.action, Action::Import { .. })),
+            "bought to reach the reserve target: {:?}",
+            plan.steps
+                .iter()
+                .map(|step| step.action)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_deadline_past_the_horizon_changes_nothing() {
+        let plan = solve(&reserved(
+            days(&[3.0, 6.0, 5.0, 5.0, 5.0, 5.0]),
+            0.75,
+            reserve_params(5.0),
+            T0 + 24 * HOUR,
+            DcKwh::new(20.6),
+        ))
+        .expect("solve");
+
+        assert!(
+            export_levels(&plan).is_empty(),
+            "sold for a deadline the horizon never reaches: {:?}",
+            plan.steps
+                .iter()
+                .map(|step| step.action)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_marginal_at_the_boundary_is_a_price_not_the_penalty() {
+        // The step that lands on the target reports "nothing more storable here" (0), like the
+        // ceiling, instead of the −10¹² the clamped row holds.
+        let plan = solve(&reserved(
+            days(&[3.0, 6.0, 5.0, 5.0, 5.0, 5.0]),
+            0.75,
+            reserve_params(5.0),
+            T0 + 3 * HOUR,
+            DcKwh::new(20.6),
+        ))
+        .expect("solve");
+
+        // Step 2 starts just under the target, so the forward difference has 0.08 kWh of
+        // headroom left to read: the terminal value, not −10¹².
+        let marginal = plan.steps[2].marginal_czk_per_kwh.get();
+        assert!(
+            marginal > 0.0 && marginal < 100.0,
+            "the boundary leaked its penalty into the price: {marginal}"
         );
     }
 
@@ -1959,7 +2264,12 @@ mod tests {
         // 25.6 kWh = the 80 % ceiling of a 32 kWh pack: no headroom, so the DC sink is shut
         // and everything above the 12 kW AC rating is refused. 16 kW − 0.117 load ≈ 15.88
         // spills, 12 exports, ~3.88 curtails.
-        let flow = next_energy(DcKwh::new(25.6), &saturating_slot(), Action::Idle, &params());
+        let flow = next_energy(
+            DcKwh::new(25.6),
+            &saturating_slot(),
+            Action::Idle,
+            &params(),
+        );
         assert!(
             (flow.ac_out_kwh.get() - 12.0).abs() < 1e-6,
             "export pins at the interface rating, got {}",
@@ -1976,7 +2286,12 @@ mod tests {
     fn headroom_absorbs_the_above_cap_surplus() {
         // 16 kWh (50 %): 9.6 kWh of headroom under the ceiling. The pack takes 9.6 kW of the
         // 15.88 kW spill, leaving 6.28 kW to export — under the 12 kW cap, so nothing curtails.
-        let flow = next_energy(DcKwh::new(16.0), &saturating_slot(), Action::Idle, &params());
+        let flow = next_energy(
+            DcKwh::new(16.0),
+            &saturating_slot(),
+            Action::Idle,
+            &params(),
+        );
         assert!(
             flow.curtailed_kwh.get() < 1e-9,
             "headroom absorbs the surplus, got {}",
@@ -2000,7 +2315,10 @@ mod tests {
             (penalty.get() - 8.0 * flow.curtailed_kwh.get()).abs() < 1e-6,
             "the penalty is price × curtailed, got {penalty}"
         );
-        assert!(penalty.get() > 20.0, "wasting ~3.9 kWh costs real money, got {penalty}");
+        assert!(
+            penalty.get() > 20.0,
+            "wasting ~3.9 kWh costs real money, got {penalty}"
+        );
     }
 
     #[test]
@@ -2028,6 +2346,7 @@ mod tests {
                 initial_energy_kwh: full,
                 now: T0,
                 params: p.clone(),
+                reserve: None,
             })
             .expect("solve");
             let step = &plan.steps[0];
