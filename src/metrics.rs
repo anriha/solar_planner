@@ -102,9 +102,9 @@ const GAUGES: [(&str, &str, &str); 7] = [
         "Battery temperature (register 586)",
     ),
     (
-        "dc_temperature",
-        "solar_dc_temperature_celsius",
-        "DC-side temperature (register 540)",
+        "radiator_temperature",
+        "solar_radiator_temperature_celsius",
+        "Radiator temperature (register 541)",
     ),
 ];
 
@@ -468,6 +468,7 @@ mod tests {
                 ("inverter_power_total", 8600.0),
                 ("battery_temperature", 16.5),
                 ("dc_temperature", 25.0),
+                ("radiator_temperature", 38.5),
                 ("pv1_power", 62.0),
                 ("pv2_power", 66.0),
             ]),
@@ -516,6 +517,18 @@ mod tests {
             line(&text, "solar_pv_power_w"),
             Some("solar_pv_power_w 128")
         );
+    }
+
+    #[test]
+    fn the_radiator_temperature_is_reported_not_the_dc_register() {
+        let text = render(&state(), NOON);
+        // Both registers are present in the fixture; only the radiator is a temperature that
+        // moves on this hardware, and the metric names the register it reads.
+        assert_eq!(
+            line(&text, "solar_radiator_temperature_celsius"),
+            Some("solar_radiator_temperature_celsius 38.5")
+        );
+        assert!(line(&text, "solar_dc_temperature_celsius").is_none());
     }
 
     #[test]
