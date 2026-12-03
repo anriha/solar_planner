@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""Fit the house-import table the planner prices sharing against.
+"""Fit the house-import profile the planner prices sharing against.
 
 The planner needs `home_kw` per 15-minute MTU: how much the flat behind its own
-meter is expected to import in the same bucket. That is a known shape with a
-known seasonal level, and sharing runs for a short window, so it is a static
-table fitted once, not a live forecast.
+meter is expected to import in the same bucket. Sharing runs for a short window,
+so the profile is the *current* shape and level, not a seasonal model: one 96-slot
+row averaged over the trailing days, fitted once and shipped as data.
 
 Source is the flat's main meter through Thanos:
 
     homeassistant_sensor_power_w{entity="sensor.main_power_total_active_power"}
 
-15-minute means, averaged per (month, local quarter hour) over the whole record.
-One row per civil month: the expected day of that month, mixing heating and
-non-heating days the way the month actually did. No heating flag, because the
-flag would be a second thing to remember and the table is only consulted while
-sharing is on.
+15-minute means, averaged per local quarter hour over the window. The default
+window is the trailing 14 days, the length of the sharing test; a year of history
+would blur in last winter's boiler stage and a mild October, neither of which is
+the load the plan is about to share against.
 
 Output is `maps/house_profile.json`; the bridge embeds it with `include_str!`,
 so a refit is a rebuild and a deploy.
@@ -61,91 +60,78 @@ def query_range(base: str, expr: str, start: int, end: int) -> list[tuple[int, f
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--thanos", default="http://nina:12902")
-    parser.add_argument("--start", default="2025-11-10T00:00:00+01:00")
+    parser.add_argument(
+        "--days", type=int, default=14, help="trailing days to average (default 14)"
+    )
     parser.add_argument("--end", default=None, help="default: now, floored to 15 min")
     parser.add_argument("--out", default="maps/house_profile.json")
     args = parser.parse_args()
 
-    start = int(datetime.fromisoformat(args.start).timestamp())
-    start -= start % STEP
     if args.end:
         end = int(datetime.fromisoformat(args.end).timestamp())
     else:
         end = int(datetime.now(timezone.utc).timestamp())
     end -= end % STEP
-    if end <= start:
+    # Whole civil days: the last `--days` Prague dates, today as far as it has run.
+    last_date = datetime.fromtimestamp(end, TZ).date()
+    first = datetime.combine(
+        last_date - timedelta(days=args.days - 1), datetime.min.time(), TZ
+    )
+    start = int(first.timestamp())
+    if start >= end:
         raise SystemExit("empty window")
 
-    # One request per calendar month keeps every query under Prometheus's 11k-point
-    # answer limit; a year at 15 minutes is ~35k points.
-    samples: dict[int, float] = {}
-    cursor = datetime.fromtimestamp(start, TZ).replace(day=1, hour=0, minute=0, second=0)
-    while int(cursor.timestamp()) <= end:
-        chunk_start = max(start, int(cursor.timestamp()))
-        nxt = (cursor.replace(day=28) + timedelta(days=4)).replace(day=1)
-        chunk_end = min(end, int(nxt.timestamp()) - 1)
-        if chunk_end >= chunk_start:
-            expr = f"avg_over_time(homeassistant_sensor_power_w{{entity=\"{HOUSE}\"}}[15m])"
-            samples.update(dict(query_range(args.thanos, expr, chunk_start, chunk_end)))
-        cursor = nxt
-
-    if not samples:
+    expr = f"avg_over_time(homeassistant_sensor_power_w{{entity=\"{HOUSE}\"}}[15m])"
+    points = query_range(args.thanos, expr, start, end)
+    if not points:
         raise SystemExit("no house samples")
 
-    # Per (month, slot): the sum of kW and the number of distinct days, so a missing
-    # scrape thins the sample instead of biasing it.
-    sums: defaultdict[tuple[int, int], float] = defaultdict(float)
-    days: defaultdict[tuple[int, int], set[str]] = defaultdict(set)
+    # Per slot: the sum of kW and the number of distinct days, so a missing scrape
+    # thins the sample instead of biasing it.
+    sums: defaultdict[int, float] = defaultdict(float)
+    days: defaultdict[int, set[str]] = defaultdict(set)
     day_kwh: defaultdict[str, float] = defaultdict(float)
-    for ts, value in samples.items():
+    for ts, value in points:
         local = datetime.fromtimestamp(ts, TZ)
         day = local.date().isoformat()
         slot = local.hour * 4 + local.minute // 15
-        month = local.month
-        sums[(month, slot)] += value / 1000.0
-        days[(month, slot)].add(day)
+        sums[slot] += value / 1000.0
+        days[slot].add(day)
         day_kwh[day] += value / 1000.0 * 0.25
 
-    months: dict[str, dict[str, object]] = {}
-    for month in range(1, 13):
-        row: list[float] = []
-        used = 0
-        for slot in range(SLOTS):
-            n = len(days[(month, slot)])
-            used = max(used, n)
-            row.append(round(sums[(month, slot)] / n, 4) if n else 0.0)
-        months[f"{month:02d}"] = {"kw": row, "days": used}
+    profile = [
+        round(sums[slot] / len(days[slot]), 4) if days[slot] else 0.0
+        for slot in range(SLOTS)
+    ]
+    daily_kwh = round(sum(profile) * 0.25, 2)
+    observed_kwh = sum(day_kwh.values()) / len(day_kwh) if day_kwh else 0.0
 
     doc = {
-        "version": 2,
+        "version": 3,
         "fitted_at": datetime.now(TZ).isoformat(timespec="seconds"),
         "source": (
             f"homeassistant_sensor_power_w{{entity=\"{HOUSE}\"}} via Thanos, "
-            f"{datetime.fromtimestamp(start, TZ).date()} to "
-            f"{datetime.fromtimestamp(end, TZ).date()}"
+            f"{datetime.fromtimestamp(start, TZ).isoformat(timespec='minutes')} to "
+            f"{datetime.fromtimestamp(end, TZ).isoformat(timespec='minutes')}"
         ),
-        "months": months,
+        "window_days": args.days,
+        "days": len(day_kwh),
+        "daily_kwh": daily_kwh,
+        "kw": profile,
     }
 
     with open(args.out, "w", encoding="utf-8") as out:
         json.dump(doc, out, indent=1)
         out.write("\n")
 
-    # The daily total each row implies, against the observed mean of its days.
-    observed: defaultdict[int, list[float]] = defaultdict(list)
-    for day, kwh in day_kwh.items():
-        observed[int(day[5:7])].append(kwh)
-    print(f"{len(samples)} samples, {len(day_kwh)} days")
-    print(f"{'month':6s} {'days':>5s} {'profile kWh/d':>14s} {'observed kWh/d':>15s}")
-    for month in range(1, 13):
-        row = months[f"{month:02d}"]
-        values = row["kw"]
-        assert isinstance(values, list)
-        seen = observed.get(month, [])
-        seen_mean = sum(seen) / len(seen) if seen else 0.0
-        print(
-            f"{month:02d} {str(row['days']):>5s} {sum(values) * 0.25:14.1f} {seen_mean:15.1f}"
-        )
+    print(
+        f"{len(points)} samples over {len(day_kwh)} days "
+        f"({datetime.fromtimestamp(start, TZ).date()} to "
+        f"{datetime.fromtimestamp(end, TZ).date()})"
+    )
+    print(f"profile {daily_kwh:.1f} kWh/day, observed mean {observed_kwh:.1f} kWh/day")
+    print(f"busiest slot {max(profile):.2f} kW at {profile.index(max(profile)) // 4:02d}:"
+          f"{profile.index(max(profile)) % 4 * 15:02d}")
     return 0
 
 

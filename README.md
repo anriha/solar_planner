@@ -24,8 +24,8 @@ it is the one interface that can move an actuator.
 
 ```
 src/            the bridge (bus, decode, planner, state, server, metrics)
-maps/           the register map, and the fitted house-import table the sharing revenue uses
-model/house/    fit.py: refits that table from the flat's meter history through Thanos
+maps/           the register map, and the fitted house-import profile the sharing revenue uses
+model/house/    fit.py: refits that profile from the flat's meter history through Thanos
 custom_components/solar_bridge/   the Home Assistant integration
 systemd/        the user unit for the Pi
 tests/          integration tests + the pinned /plan.json fixture

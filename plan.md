@@ -1450,22 +1450,22 @@ market-priced: a curtailed kWh is a surplus kWh, so its marginal sale sits beyon
 house's appetite. `PriceAboveStoredValue` now carries `export_price`, the blended price the
 sale actually earned, not the market price the settlement would not pay.
 
-**The house input is a table, not a feed.** `model/house/fit.py` fits `12 × 96` mean kW
-(month, MTU) from the flat's main meter through Thanos: 37 294 fifteen-minute samples over 389
-days, one row per civil month, the expected day of that month with heating and non-heating
-days mixed the way the month did. No heating flag: it would be a second thing to remember for
-a two-week window, and next year the test is not planned to run. The result is
-`maps/house_profile.json`, embedded with `include_str!` like the register map and looked up
-by Prague wall clock, so a DST day is 92 or 100 slots and the lookup follows the clock. Rows
-check out against the measurement pass: January 60.1 kWh/day, February 50.1, March 27.6,
-November 47.8, December 53.6, the summer base 17–22. `HorizonActor` owns the table and
-`assemble` fills `Slot.home_kw` per MTU.
+**The house input is a profile of the current days, not a feed.** `model/house/fit.py` fits
+one 96-slot row of mean kW from the flat's main meter through Thanos over the last 14 Prague
+dates (the length of the sharing test): 1 338 fifteen-minute samples, 2026-11-20 to
+2026-12-03, giving 56.5 kWh/day with the busiest slot 4.7 kW at 19:30. A year of
+history would blur in last winter's third boiler stage and a mild October, neither of which is
+the load the plan is about to share against. No heating flag either: it would be a second
+thing to remember for a two-week window, and next year the test is not planned to run. The
+result is `maps/house_profile.json`, embedded with `include_str!` like the register map and
+looked up by Prague wall clock, so a DST day is 92 or 100 slots and the lookup follows the
+clock. `HorizonActor` owns the profile and `assemble` fills `Slot.home_kw` per MTU.
 
 Why not the two-stage forecast: in the Nov 2026 out-of-sample fold the static heating profile
 beat it on the metric the invoice follows (monthly sharing A +2 % against +5 %, daily A 0.686
 against 0.753 kWh). The model's edge is cold-snap days, and sharing is off in the winter when
-those matter. The fitted table is the route; the forecast is parked until sharing becomes a
-summer arrangement, and `model/house/fit.py` is how it would be revisited.
+those matter. The trailing profile is the route; the forecast is parked until sharing becomes
+a summer arrangement, and `model/house/fit.py` is how it would be revisited.
 
 **Policy.** Three directives: `sharing_enabled` (default **off**, the winter regime),
 `share_value_czk` (0.4, the current tariff's silova component; tariff-dependent, one-line
