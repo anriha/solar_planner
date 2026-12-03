@@ -316,14 +316,6 @@ pub struct Directives {
     /// market even when the house would take it.
     #[serde(default = "default_share_key")]
     pub share_key_pct: Percent,
-    /// Which house-table row the sharing revenue is priced against: heating on or off.
-    ///
-    /// A human fact, not an inference: temperature alone cannot say whether the heating is
-    /// running (March 2026 overpredicted by 31 % on that assumption). Defaults **on**
-    /// because the table is first deployed in the heating season; flip it when the heating
-    /// is switched off, or a summer plan prices the wrong level.
-    #[serde(default = "default_heating_enabled")]
-    pub heating_enabled: bool,
     /// Measured ÷ forecast, applied to every forecast kWh.
     pub forecast_calibration: f64,
     /// Energy-grid resolution the DP walks, kWh.
@@ -384,9 +376,6 @@ fn default_share_key() -> Percent {
     Percent::try_from(100.0).expect("static bound")
 }
 
-fn default_heating_enabled() -> bool {
-    true
-}
 
 impl Default for Directives {
     fn default() -> Self {
@@ -409,7 +398,6 @@ impl Default for Directives {
             sharing_enabled: false,
             share_value_czk: default_share_value(),
             share_key_pct: default_share_key(),
-            heating_enabled: default_heating_enabled(),
             forecast_calibration: 1.0,
             energy_step_kwh: 0.32,
             action_step_kw: 1.2,
@@ -583,14 +571,11 @@ impl Directives {
                 }
                 set(&mut self.sell_fee_czk, new)
             }
-            "sharing_enabled" | "heating_enabled" => {
+            "sharing_enabled" => {
                 let new = value
                     .as_bool()
                     .ok_or_else(|| invalid(name, "expected true/false"))?;
-                match name {
-                    "sharing_enabled" => set(&mut self.sharing_enabled, new),
-                    _ => set(&mut self.heating_enabled, new),
-                }
+                set(&mut self.sharing_enabled, new)
             }
             "share_value_czk" => {
                 let new = price(&value, name)?;
@@ -1077,9 +1062,6 @@ pub fn directive_schema() -> serde_json::Value {
             unit: Some("%"),
             step: Some(1.0),
             label: Some("Allocation key"),
-        },
-        DirectiveSpec::Bool {
-            name: "heating_enabled",
         },
         DirectiveSpec::Number {
             name: "forecast_calibration",

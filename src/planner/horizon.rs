@@ -42,7 +42,7 @@ use thiserror::Error;
 use crate::planner::Slot;
 use crate::planner::TerminalValue;
 use crate::planner::forecast::{ForecastError, PvPoint, PvSource};
-use crate::planner::house::{HouseProfile, Regime};
+use crate::planner::house::HouseProfile;
 use crate::planner::price::{PriceCache, PriceError, PricePoint, PriceSource};
 use crate::units::{AcKw, CzkPerKwh, DcKw};
 
@@ -87,9 +87,6 @@ pub struct HorizonParams {
     pub buy_seller_fee: CzkPerKwh,
     /// The plant's own AC draw (inverter + Pi), constant across MTUs.
     pub load_kw: AcKw,
-    /// Which house-table row the sharing revenue is priced against, from the
-    /// `heating_enabled` directive. A flag, not an inference: the heating is a human fact.
-    pub heating_enabled: bool,
     /// Measured ÷ forecast, applied to every forecast kWh. A directive, because the
     /// ratio drifts with the seasons and the model does not.
     pub forecast_calibration: f64,
@@ -132,11 +129,6 @@ pub fn assemble(
     params: &HorizonParams,
     house: &HouseProfile,
 ) -> Result<Vec<Slot>, HorizonError> {
-    let regime = if params.heating_enabled {
-        Regime::Heating
-    } else {
-        Regime::Base
-    };
     let start = current_mtu_start(now);
     let priced: BTreeMap<i64, &PricePoint> = prices.iter().map(|p| (p.mtu.start, p)).collect();
     let forecast: BTreeMap<i64, &PvPoint> = pv.iter().map(|p| (p.mtu.start, p)).collect();
@@ -173,7 +165,7 @@ pub fn assemble(
                     .map(|point| point.dc_kwh / price.mtu.hours * params.forecast_calibration)
                     .unwrap_or(DcKw::ZERO),
                 load_kw: params.load_kw,
-                home_kw: house.at(*mtu_start, regime),
+                home_kw: house.at(*mtu_start),
             }
         })
         .collect();
@@ -446,7 +438,6 @@ mod tests {
             buy_distribution: CzkPerKwh::new(2.5),
             buy_seller_fee: CzkPerKwh::new(0.3),
             load_kw: AcKw::new(0.09),
-            heating_enabled: true,
             forecast_calibration: 1.0,
         }
     }

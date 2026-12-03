@@ -165,7 +165,6 @@ pub fn horizon_params(directives: &Directives) -> HorizonParams {
         buy_distribution: CzkPerKwh::new(directives.buy_distribution_czk.get()),
         buy_seller_fee: CzkPerKwh::new(directives.buy_seller_fee_czk.get()),
         load_kw: AcKw::new(PLANT_LOAD_KW),
-        heating_enabled: directives.heating_enabled,
         forecast_calibration: directives.forecast_calibration,
     }
 }

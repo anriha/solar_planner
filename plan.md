@@ -1450,14 +1450,16 @@ market-priced: a curtailed kWh is a surplus kWh, so its marginal sale sits beyon
 house's appetite. `PriceAboveStoredValue` now carries `export_price`, the blended price the
 sale actually earned, not the market price the settlement would not pay.
 
-**The house input is a table, not a feed.** `model/house/fit.py` fits `12 × 2 × 96` mean kW
-(month, heating regime, MTU) from the flat's main meter through Thanos: 37 292 fifteen-minute
-samples over 389 days, the regime being space-heating above 3 kWh/day, with cells under three
-days falling back to the regime-wide profile. The result is `maps/house_profile.json`,
-embedded with `include_str!` like the register map and looked up by Prague wall clock, so a
-DST day is 92 or 100 slots and the lookup follows the clock. Rows check out against the
-measurement pass: January heating 60.1 kWh/day, November 48.1, December 53.6, the summer base
-17–22. `HorizonActor` owns the table and `assemble` fills `Slot.home_kw` per MTU.
+**The house input is a table, not a feed.** `model/house/fit.py` fits `12 × 96` mean kW
+(month, MTU) from the flat's main meter through Thanos: 37 294 fifteen-minute samples over 389
+days, one row per civil month, the expected day of that month with heating and non-heating
+days mixed the way the month did. No heating flag: it would be a second thing to remember for
+a two-week window, and next year the test is not planned to run. The result is
+`maps/house_profile.json`, embedded with `include_str!` like the register map and looked up
+by Prague wall clock, so a DST day is 92 or 100 slots and the lookup follows the clock. Rows
+check out against the measurement pass: January 60.1 kWh/day, February 50.1, March 27.6,
+November 47.8, December 53.6, the summer base 17–22. `HorizonActor` owns the table and
+`assemble` fills `Slot.home_kw` per MTU.
 
 Why not the two-stage forecast: in the Nov 2026 out-of-sample fold the static heating profile
 beat it on the metric the invoice follows (monthly sharing A +2 % against +5 %, daily A 0.686
@@ -1465,13 +1467,11 @@ against 0.753 kWh). The model's edge is cold-snap days, and sharing is off in th
 those matter. The fitted table is the route; the forecast is parked until sharing becomes a
 summer arrangement, and `model/house/fit.py` is how it would be revisited.
 
-**Policy.** Four directives: `sharing_enabled` (default **off**, the winter regime),
+**Policy.** Three directives: `sharing_enabled` (default **off**, the winter regime),
 `share_value_czk` (0.4, the current tariff's silova component; tariff-dependent, one-line
-edit), `share_key_pct` (100 for the 1→1 group), `heating_enabled` (default **on**, because the
-first deploy is in the heating season; a human fact, not an inference — March 2026 failed at
-31 % when the regime was assumed). `share_value_czk` is deliberately not the agreed transfer
-price: both meters are the same owner, so the transfer cancels and only the avoided cost
-moves.
+edit) and `share_key_pct` (100 for the 1→1 group). `share_value_czk` is deliberately not the
+agreed transfer price: both meters are the same owner, so the transfer cancels and only the
+avoided cost moves.
 
 **Surfaces.** `PlanStep` gains `home_kw` and `shared_kwh`, `ViewStep`/`DayTotals` the same, so
 a plan frame explains why an export earned less than spot. `/metrics` gains
@@ -1483,15 +1483,14 @@ a plan frame explains why an export earned less than spot. `/metrics` gains
 with `file not found for module house` and, once the module was snapshotted, would have failed
 on the JSON. `maps/*.json` is now in the filter, and `nix build .#solar-bridge-arm` exits 0.
 
-`cargo test` **248 passed / 0 failed / 3 ignored** (132 lib, 116 integration), `python3 -m
+`cargo test` **249 passed / 0 failed / 3 ignored** (133 lib, 116 integration), `python3 -m
 unittest` 15 passed, clippy clean on the touched files. New tests: the revenue split at and
 below the cap, a key below 100 %, sharing off equals market pricing, the terminal bound, a
 two-hour case where sharing moves the sale out of the house's absorbing hour, no shared sale
 beating the market, and a zero key rejected.
 
-**What is left for the 14-day test.** Deploy, set `sharing_enabled`, keep `heating_enabled`
-true while the heating runs, and compare the plan's expected allocation with the EDC
-settlement per day (not per MTU: rule phase offset). The Grafana export-money rule still
+**What is left for the 14-day test.** Deploy, set `sharing_enabled`, and compare the plan's
+expected allocation with the EDC settlement per day (not per MTU: rule phase offset). The Grafana export-money rule still
 prices every kWh at výkup and overstates the shared part (`board-5fo`, sharing-adjusted rule
 or a labelled variant). The `share_value_czk` composition is accepted as-is; the first
 vyhodnocení only has to confirm that `A = min(D, I)` lands in practice.
