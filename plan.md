@@ -1468,8 +1468,9 @@ those matter. The trailing profile is the route; the forecast is parked until sh
 a summer arrangement, and `model/house/fit.py` is how it would be revisited.
 
 **Policy.** Three directives: `sharing_enabled` (default **off**, the winter regime),
-`share_value_czk` (0.4, the current tariff's silova component; tariff-dependent, one-line
-edit) and `share_key_pct` (100 for the 1→1 group). `share_value_czk` is deliberately not the
+`share_value_czk` (3.59 since 2026-12-04, originally 0.4: the household's avoided energy
+component is ~4 CZK/kWh, the earlier 0.4 came from a wrong distribution split; tariff-
+dependent, one-line edit) and `share_key_pct` (100 for the 1→1 group). `share_value_czk` is deliberately not the
 agreed transfer price: both meters are the same owner, so the transfer cancels and only the
 avoided cost moves.
 

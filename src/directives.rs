@@ -306,9 +306,9 @@ pub struct Directives {
     pub sharing_enabled: bool,
     /// What a shared kWh is worth to the owner, CZK/kWh: the household's avoided **energy
     /// component**. The distribution and system charges are still paid on a shared kWh, so
-    /// this is not the household's all-in price (4.1) and not the agreed transfer price
-    /// (which cancels between two meters of the same owner). 0.4 is the current tariff's
-    /// silova component; the knob exists because it is tariff-dependent.
+    /// this is not the household's all-in price and not the agreed transfer price (which
+    /// cancels between two meters of the same owner). 3.59 is the owner's current figure,
+    /// around 4 CZK/kWh; the knob exists because it is tariff-dependent.
     #[serde(default = "default_share_value")]
     pub share_value_czk: Price,
     /// EDC allocation key, percent: the share of the plant's delivery that can be allocated
@@ -369,7 +369,7 @@ fn default_battery_charge_kw() -> f64 {
 }
 
 fn default_share_value() -> Price {
-    Price::try_from(0.4).expect("static bound")
+    Price::try_from(3.59).expect("static bound")
 }
 
 fn default_share_key() -> Percent {
