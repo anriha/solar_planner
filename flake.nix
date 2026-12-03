@@ -65,11 +65,12 @@
           craneLibNative = (inputs.crane.mkLib nativePkgs).overrideToolchain nativeToolchain;
           craneLibArm = (inputs.crane.mkLib armPkgs).overrideToolchain armToolchain;
 
-          # cleanCargoSource drops maps/ - include_str!("../maps/...") needs it.
+          # cleanCargoSource drops maps/ - include_str!("../maps/...") needs it (the map is
+          # TOML, the fitted house table is JSON).
           sourceFilter =
             path: type:
             (craneLibNative.filterCargoSources path type)
-            || (builtins.match ".*/maps/.*\\.toml$" path != null)
+            || (builtins.match ".*/maps/.*\\.(toml|json)$" path != null)
             || (builtins.match ".*/tests/fixtures/.*\\.(xml|json)$" path != null);
 
           src = lib.cleanSourceWith {

@@ -304,7 +304,7 @@ fn corrupt_file_is_a_loud_error() {
 #[test]
 fn directive_schema_matches_frozen_contract() {
     // serde emits internally-tagged variants with alphabetically sorted keys
-    // (content buffering), so compare parsed JSON, not bytes. The first fifteen entries
+    // (content buffering), so compare parsed JSON, not bytes. The first nineteen entries
     // are the policy scalars; the rest are the four curves in CURVE_NAMES order, five
     // points × (power, efficiency) each.
     let actual: serde_json::Value =
@@ -323,6 +323,10 @@ fn directive_schema_matches_frozen_contract() {
             {"max":10000.0,"min":0.0,"name":"buy_distribution_czk","nullable":false,"step":0.001,"type":"number","unit":"CZK/kWh"},
             {"max":10000.0,"min":0.0,"name":"buy_seller_fee_czk","nullable":false,"step":0.001,"type":"number","unit":"CZK/kWh"},
             {"max":10000.0,"min":0.0,"name":"sell_fee_czk","nullable":false,"step":0.001,"type":"number","unit":"CZK/kWh"},
+            {"name":"sharing_enabled","type":"bool"},
+            {"label":"Shared kWh value","max":5.0,"min":0.0,"name":"share_value_czk","nullable":false,"step":0.01,"type":"number","unit":"CZK/kWh"},
+            {"label":"Allocation key","max":100.0,"min":0.1,"name":"share_key_pct","nullable":false,"step":1.0,"type":"number","unit":"%"},
+            {"name":"heating_enabled","type":"bool"},
             {"max":3.0,"min":0.1,"name":"forecast_calibration","nullable":false,"type":"number"},
             {"max":5.0,"min":0.05,"name":"energy_step_kwh","nullable":false,"type":"number","unit":"kWh"},
             {"max":5.0,"min":0.1,"name":"action_step_kw","nullable":false,"type":"number","unit":"kW"},

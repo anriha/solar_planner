@@ -60,6 +60,7 @@ fn live_params(action_step_kw: f64, energy_step_kwh: f64) -> Params {
         energy_step_kwh: DcKwh::new(energy_step_kwh),
         action_step_kw: AcKw::new(action_step_kw),
         reserve_headroom_kwh: DcKwh::ZERO,
+        share: None,
         terminal: TerminalValue {
             czk_per_kwh: CzkPerKwh::new(7.974),
         },
@@ -98,6 +99,7 @@ fn problem(slots: usize, action_step_kw: f64, energy_step_kwh: f64, soc: f64) ->
                 // Net spot × 21 % VAT, then the ceník's VAT-inclusive charges.
                 price_buy: CzkPerKwh::new(spot * 1.21 + 2.515 + 0.3),
                 pv_kw: DcKw::new(slot_pv(i)),
+                home_kw: AcKw::ZERO,
                 load_kw: AcKw::new(0.09),
             }
         })

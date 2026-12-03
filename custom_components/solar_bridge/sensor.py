@@ -140,6 +140,13 @@ class PlanNetSensor(CoordinatorEntity[DataUpdateCoordinator[Any]], SensorEntity)
             "segments": len(runs),
             "days": by_day(runs, dt_util.DEFAULT_TIME_ZONE),
         }
+        shared_kwh = sum(
+            step.get("shared_kwh", 0.0)
+            for step in plan.get("steps") or ()
+            if isinstance(step, dict)
+        )
+        if shared_kwh:
+            attributes["expected_shared_kwh"] = round(shared_kwh, 2)
         if (upcoming_run := upcoming(plan, dt_util.utcnow().timestamp())) is not None:
             attributes["next"] = {
                 "start": _moment(upcoming_run.start),

@@ -182,6 +182,7 @@ mod tests {
                 czk_per_kwh: CzkPerKwh::new(7.974),
             },
             reserve_headroom_kwh: DcKwh::new(reserve_kwh),
+            share: None,
         }
     }
 
@@ -195,6 +196,7 @@ mod tests {
             price_buy: CzkPerKwh::new(8.0),
             pv_kw: DcKw::new(pv_kw),
             load_kw: AcKw::new(0.117),
+            home_kw: AcKw::ZERO,
         }
     }
 

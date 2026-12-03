@@ -29,7 +29,7 @@ use crate::planner::price::PriceSource;
 use crate::planner::reserve;
 use crate::planner::{
     Action, BOOTSTRAP_TERMINAL_CZK_PER_KWH, CAPACITY_KWH, EfficiencyCurve, Params, Plan, PlanError,
-    Problem, TerminalValue, solve,
+    Problem, Share, TerminalValue, solve,
 };
 use crate::state::{GetState, StateActor, Update};
 use crate::telemetry::{ExtractError, PlanningSignals};
@@ -98,8 +98,21 @@ pub fn device_params(directives: &Directives, terminal: TerminalValue) -> Params
         energy_step_kwh: DcKwh::new(directives.energy_step_kwh),
         action_step_kw: AcKw::new(directives.action_step_kw),
         reserve_headroom_kwh: DcKwh::new(directives.reserve_headroom_kwh),
+        share: sharing(directives),
         terminal,
     }
+}
+
+/// The sharing regime from policy, or `None` while it is off (the winter default).
+///
+/// The key arrives as a percentage because that is what the entity shows; the solver wants a
+/// fraction. `Directives::apply` keeps it in `(0, 100]`, so the division cannot produce the
+/// zero or negative key [`crate::planner::validate_params`] rejects.
+fn sharing(directives: &Directives) -> Option<Share> {
+    directives.sharing_enabled.then(|| Share {
+        value: CzkPerKwh::new(directives.share_value_czk.get()),
+        key: directives.share_key_pct.get() / 100.0,
+    })
 }
 
 /// Directives hold the curve as percent pairs; the solver wants fractions. Infallible:
@@ -152,6 +165,7 @@ pub fn horizon_params(directives: &Directives) -> HorizonParams {
         buy_distribution: CzkPerKwh::new(directives.buy_distribution_czk.get()),
         buy_seller_fee: CzkPerKwh::new(directives.buy_seller_fee_czk.get()),
         load_kw: AcKw::new(PLANT_LOAD_KW),
+        heating_enabled: directives.heating_enabled,
         forecast_calibration: directives.forecast_calibration,
     }
 }

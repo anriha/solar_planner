@@ -48,9 +48,11 @@ fn fixture_plan() -> Plan {
         price_sell: CzkPerKwh::new(price_sell),
         price_buy: CzkPerKwh::new(price_buy),
         pv_kw: DcKw::new(pv_kw),
+        home_kw: AcKw::ZERO,
         action,
         battery_out_kwh: DcKwh::new(1.5),
         ac_kwh: AcKwh::new(ac_kwh),
+        shared_kwh: AcKwh::ZERO,
         energy_after_kwh: DcKwh::new(energy_after_kwh),
         net_czk: Czk::new(net_czk),
         marginal_czk_per_kwh: CzkPerKwh::new(5.32),
@@ -69,7 +71,7 @@ fn fixture_plan() -> Plan {
             20.0,
             15.68,
             Reason::PriceAboveStoredValue {
-                price_sell: CzkPerKwh::new(7.9),
+                export_price: CzkPerKwh::new(7.9),
                 marginal: CzkPerKwh::new(5.32),
             },
         ),
@@ -113,7 +115,7 @@ fn fixture_plan() -> Plan {
             21.0,
             6.48,
             Reason::PriceAboveStoredValue {
-                price_sell: CzkPerKwh::new(7.2),
+                export_price: CzkPerKwh::new(7.2),
                 marginal: CzkPerKwh::new(5.0),
             },
         ),
@@ -286,7 +288,7 @@ fn a_withdrawn_plan_projects_to_an_empty_view() {
 fn every_reason_kind_matches_its_wire_tag_and_describes_itself() {
     let reasons = [
         Reason::PriceAboveStoredValue {
-            price_sell: CzkPerKwh::new(7.9),
+            export_price: CzkPerKwh::new(7.9),
             marginal: CzkPerKwh::new(5.32),
         },
         Reason::PvCannotBeStored {

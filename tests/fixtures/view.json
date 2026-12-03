@@ -7,7 +7,8 @@
       "mtus": 2,
       "net_czk": 8.52,
       "pv_kwh": 0.0,
-      "sell_kwh": 1.99
+      "sell_kwh": 1.99,
+      "shared_kwh": 0.0
     },
     {
       "buy_kwh": 0.0,
@@ -15,7 +16,8 @@
       "mtus": 5,
       "net_czk": 28.25,
       "pv_kwh": 6.3,
-      "sell_kwh": 3.49
+      "sell_kwh": 3.49,
+      "shared_kwh": 0.0
     }
   ],
   "from": 1793831400,
@@ -25,6 +27,7 @@
       "ac_kw": 7.94,
       "at": "2026-11-04T23:30:00+01:00",
       "command_kw": 8.4,
+      "home_kw": 0.0,
       "hours": 0.25,
       "kind": "export",
       "net_czk": 15.68,
@@ -33,6 +36,7 @@
       "pv_kw": 0.0,
       "reason": "sell 7.90 > stored 5.32 CZK/kWh",
       "reason_kind": "price_above_stored_value",
+      "shared_kwh": 0.0,
       "soc_end_pct": 62.5,
       "start": 1793831400
     },
@@ -40,6 +44,7 @@
       "ac_kw": -8.84,
       "at": "2026-11-04T23:45:00+01:00",
       "command_kw": -9.6,
+      "home_kw": 0.0,
       "hours": 0.25,
       "kind": "import",
       "net_czk": -7.16,
@@ -48,6 +53,7 @@
       "pv_kw": 0.0,
       "reason": "buy 3.24 < later 5.32 CZK/kWh",
       "reason_kind": "buy_below_future_value",
+      "shared_kwh": 0.0,
       "soc_end_pct": 75.0,
       "start": 1793832300
     },
@@ -55,6 +61,7 @@
       "ac_kw": 0.0,
       "at": "2026-11-05T11:00:00+01:00",
       "command_kw": 0.0,
+      "home_kw": 0.0,
       "hours": 0.25,
       "kind": "idle",
       "net_czk": 0.0,
@@ -63,6 +70,7 @@
       "pv_kw": 2.5,
       "reason": "hold: stored 5.32, best later 8.40 CZK/kWh",
       "reason_kind": "hold_for_later",
+      "shared_kwh": 0.0,
       "soc_end_pct": 68.8,
       "start": 1793872800
     },
@@ -70,6 +78,7 @@
       "ac_kw": 3.6,
       "at": "2026-11-05T11:15:00+01:00",
       "command_kw": 3.6,
+      "home_kw": 0.0,
       "hours": 0.25,
       "kind": "export",
       "net_czk": 6.48,
@@ -78,6 +87,7 @@
       "pv_kw": 4.0,
       "reason": "sell 7.20 > stored 5.00 CZK/kWh",
       "reason_kind": "price_above_stored_value",
+      "shared_kwh": 0.0,
       "soc_end_pct": 65.6,
       "start": 1793873700
     },
@@ -85,6 +95,7 @@
       "ac_kw": 0.0,
       "at": "2026-11-05T11:30:00+01:00",
       "command_kw": 0.0,
+      "home_kw": 0.0,
       "hours": 0.25,
       "kind": "idle",
       "net_czk": 0.0,
@@ -93,6 +104,7 @@
       "pv_kw": 6.5,
       "reason": "idle",
       "reason_kind": "idle",
+      "shared_kwh": 0.0,
       "soc_end_pct": 62.5,
       "start": 1793874600
     },
@@ -100,6 +112,7 @@
       "ac_kw": 7.94,
       "at": "2026-11-05T11:45:00+01:00",
       "command_kw": 8.4,
+      "home_kw": 0.0,
       "hours": 0.25,
       "kind": "export",
       "net_czk": 17.87,
@@ -108,6 +121,7 @@
       "pv_kw": 7.2,
       "reason": "PV 9.5 kW, headroom 1.2 kW",
       "reason_kind": "pv_cannot_be_stored",
+      "shared_kwh": 0.0,
       "soc_end_pct": 71.9,
       "start": 1793875500
     },
@@ -115,6 +129,7 @@
       "ac_kw": 2.4,
       "at": "2026-11-05T12:00:00+01:00",
       "command_kw": 0.0,
+      "home_kw": 0.0,
       "hours": 0.25,
       "kind": "idle",
       "net_czk": 3.9,
@@ -123,6 +138,7 @@
       "pv_kw": 5.0,
       "reason": "PV 5.0 kW, headroom 0.0 kW",
       "reason_kind": "pv_cannot_be_stored",
+      "shared_kwh": 0.0,
       "soc_end_pct": 65.6,
       "start": 1793876400
     }

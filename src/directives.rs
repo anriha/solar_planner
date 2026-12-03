@@ -299,6 +299,31 @@ pub struct Directives {
     /// Deducted from the spot price, CZK/kWh. **Its own fee**, not the buy-side one: what
     /// the trader keeps on an export, separate from what it charges on an import.
     pub sell_fee_czk: Price,
+    /// Price the plan for EDC sharing: an exported kWh the house absorbs earns the shared
+    /// value instead of the market price. Default **off**, because sharing is a short
+    /// contractual window and the winter plan is a pure sell model.
+    #[serde(default)]
+    pub sharing_enabled: bool,
+    /// What a shared kWh is worth to the owner, CZK/kWh: the household's avoided **energy
+    /// component**. The distribution and system charges are still paid on a shared kWh, so
+    /// this is not the household's all-in price (4.1) and not the agreed transfer price
+    /// (which cancels between two meters of the same owner). 0.4 is the current tariff's
+    /// silova component; the knob exists because it is tariff-dependent.
+    #[serde(default = "default_share_value")]
+    pub share_value_czk: Price,
+    /// EDC allocation key, percent: the share of the plant's delivery that can be allocated
+    /// to the house. 100 for a one-to-one group; a smaller key means the rest is sold to the
+    /// market even when the house would take it.
+    #[serde(default = "default_share_key")]
+    pub share_key_pct: Percent,
+    /// Which house-table row the sharing revenue is priced against: heating on or off.
+    ///
+    /// A human fact, not an inference: temperature alone cannot say whether the heating is
+    /// running (March 2026 overpredicted by 31 % on that assumption). Defaults **on**
+    /// because the table is first deployed in the heating season; flip it when the heating
+    /// is switched off, or a summer plan prices the wrong level.
+    #[serde(default = "default_heating_enabled")]
+    pub heating_enabled: bool,
     /// Measured ÷ forecast, applied to every forecast kWh.
     pub forecast_calibration: f64,
     /// Energy-grid resolution the DP walks, kWh.
@@ -351,6 +376,18 @@ fn default_battery_charge_kw() -> f64 {
     BATTERY_MAX_KW
 }
 
+fn default_share_value() -> Price {
+    Price::try_from(0.4).expect("static bound")
+}
+
+fn default_share_key() -> Percent {
+    Percent::try_from(100.0).expect("static bound")
+}
+
+fn default_heating_enabled() -> bool {
+    true
+}
+
 impl Default for Directives {
     fn default() -> Self {
         let percent = |value: f64| Percent::try_from(value).expect("static bound");
@@ -369,6 +406,10 @@ impl Default for Directives {
             buy_distribution_czk: default_buy_distribution(),
             buy_seller_fee_czk: default_buy_seller_fee(),
             sell_fee_czk: price(0.5),
+            sharing_enabled: false,
+            share_value_czk: default_share_value(),
+            share_key_pct: default_share_key(),
+            heating_enabled: default_heating_enabled(),
             forecast_calibration: 1.0,
             energy_step_kwh: 0.32,
             action_step_kw: 1.2,
@@ -541,6 +582,29 @@ impl Directives {
                     return Err(invalid(name, "expected a non-negative fee"));
                 }
                 set(&mut self.sell_fee_czk, new)
+            }
+            "sharing_enabled" | "heating_enabled" => {
+                let new = value
+                    .as_bool()
+                    .ok_or_else(|| invalid(name, "expected true/false"))?;
+                match name {
+                    "sharing_enabled" => set(&mut self.sharing_enabled, new),
+                    _ => set(&mut self.heating_enabled, new),
+                }
+            }
+            "share_value_czk" => {
+                let new = price(&value, name)?;
+                if new.get() < 0.0 {
+                    return Err(invalid(name, "expected a non-negative value"));
+                }
+                set(&mut self.share_value_czk, new)
+            }
+            "share_key_pct" => {
+                let new = percent(&value, name)?;
+                if new.get() <= 0.0 {
+                    return Err(invalid(name, "the allocation key must be above zero"));
+                }
+                set(&mut self.share_key_pct, new)
             }
             "forecast_calibration" => set(
                 &mut self.forecast_calibration,
@@ -992,6 +1056,30 @@ pub fn directive_schema() -> serde_json::Value {
             unit: Some("CZK/kWh"),
             step: Some(0.001),
             label: None,
+        },
+        DirectiveSpec::Bool {
+            name: "sharing_enabled",
+        },
+        DirectiveSpec::Number {
+            name: "share_value_czk",
+            min: 0.0,
+            max: 5.0,
+            nullable: false,
+            unit: Some("CZK/kWh"),
+            step: Some(0.01),
+            label: Some("Shared kWh value"),
+        },
+        DirectiveSpec::Number {
+            name: "share_key_pct",
+            min: 0.1,
+            max: 100.0,
+            nullable: false,
+            unit: Some("%"),
+            step: Some(1.0),
+            label: Some("Allocation key"),
+        },
+        DirectiveSpec::Bool {
+            name: "heating_enabled",
         },
         DirectiveSpec::Number {
             name: "forecast_calibration",

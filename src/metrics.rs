@@ -195,6 +195,20 @@ pub fn render(state: &StatePayload, now: i64) -> String {
                 "AC power the plan commands for the MTU in force, export positive",
                 step.action.signed_kw(),
             );
+            family(
+                &mut out,
+                "solar_plan_home_kw",
+                "gauge",
+                "Expected house import the sharing revenue is priced against, for the MTU in force",
+                step.home_kw.get(),
+            );
+            family(
+                &mut out,
+                "solar_plan_shared_kwh",
+                "gauge",
+                "Export energy EDC would allocate to the house in the MTU in force",
+                step.shared_kwh.get(),
+            );
         }
 
         if let Some(remaining) = forecast_remaining_today(plan, now) {
@@ -234,6 +248,13 @@ pub fn render(state: &StatePayload, now: i64) -> String {
                 "gauge",
                 "AC energy the plan still expects to import before the next Prague midnight",
                 rest.import_kwh,
+            );
+            family(
+                &mut out,
+                "solar_plan_expected_shared_kwh_rest_of_day",
+                "gauge",
+                "Export energy the plan expects EDC to allocate to the house before the next Prague midnight",
+                rest.shared_kwh,
             );
             family(
                 &mut out,
@@ -326,6 +347,7 @@ struct RestOfDay {
     net_czk: f64,
     export_kwh: f64,
     import_kwh: f64,
+    shared_kwh: f64,
     soc_end_pct: f64,
 }
 
@@ -338,6 +360,7 @@ fn rest_of_today(plan: &Plan, now: i64) -> Option<RestOfDay> {
         net_czk: 0.0,
         export_kwh: 0.0,
         import_kwh: 0.0,
+        shared_kwh: 0.0,
         soc_end_pct: 0.0,
     };
     for step in steps {
@@ -349,6 +372,7 @@ fn rest_of_today(plan: &Plan, now: i64) -> Option<RestOfDay> {
         } else {
             rest.import_kwh -= step.ac_kwh.get();
         }
+        rest.shared_kwh += step.shared_kwh.get();
         rest.soc_end_pct = step.energy_after_kwh.get() / CAPACITY_KWH * 100.0;
     }
     // A sum of `f64`s prints as 6.300000000000001, and this exposition is read by humans as
@@ -357,6 +381,7 @@ fn rest_of_today(plan: &Plan, now: i64) -> Option<RestOfDay> {
         net_czk: round3(rest.net_czk),
         export_kwh: round3(rest.export_kwh),
         import_kwh: round3(rest.import_kwh),
+        shared_kwh: round3(rest.shared_kwh),
         soc_end_pct: round3(rest.soc_end_pct),
     })
 }
@@ -427,9 +452,11 @@ mod tests {
             price_sell: CzkPerKwh::new(4.94),
             price_buy: CzkPerKwh::new(8.8),
             pv_kw: DcKw::new(pv_kw),
+            home_kw: AcKw::ZERO,
             action,
             battery_out_kwh: DcKwh::new(0.0),
             ac_kwh: AcKwh::new(2.1),
+            shared_kwh: AcKwh::ZERO,
             energy_after_kwh: DcKwh::new(CAPACITY_KWH),
             net_czk: Czk::new(10.0),
             marginal_czk_per_kwh: CzkPerKwh::new(5.0),

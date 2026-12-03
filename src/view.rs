@@ -63,6 +63,10 @@ pub struct ViewStep {
     pub price_sell: f64,
     pub price_buy: f64,
     pub pv_kw: f64,
+    /// Expected house import the sharing revenue was priced against, kW AC. Zero while
+    /// sharing is off; otherwise the cap on how much of this MTU's export earns the shared
+    /// value.
+    pub home_kw: f64,
     /// AC power that crossed the meter, **signed**: positive exported, negative imported.
     /// Derived from `ac_kwh / hours`, never from the command — an export target of 8.4 kW
     /// metered 7.9 kW on 2026-11-08, and an import command of 9.6 kW metered 7.8 kW. Bar
@@ -71,6 +75,9 @@ pub struct ViewStep {
     /// What the DP commanded, signed the same way. A **marker**, not a bar length: the
     /// command is an offer the plant may accept only partly (see [`Self::ac_kw`]).
     pub command_kw: f64,
+    /// AC energy EDC would allocate to the house this MTU, kWh: the part of the export
+    /// that earns the shared value instead of the market price. Zero while sharing is off.
+    pub shared_kwh: f64,
     /// `idle` | `export` | `import` — the DP's decision, for colouring and filters.
     pub kind: &'static str,
     /// Planned state of charge at the end of the MTU, percent of nameplate.
@@ -91,6 +98,8 @@ pub struct DayTotals {
     pub sell_kwh: f64,
     pub buy_kwh: f64,
     pub pv_kwh: f64,
+    /// Exported energy the settlement would allocate to the house, kWh.
+    pub shared_kwh: f64,
     pub net_czk: f64,
     pub mtus: usize,
 }
@@ -126,6 +135,7 @@ impl View {
                 bucket.buy_kwh -= step.ac_kwh.get();
             }
             bucket.pv_kwh += step.pv_kw.get() * step.mtu.hours.get();
+            bucket.shared_kwh += step.shared_kwh.get();
             bucket.net_czk += step.net_czk.get();
             bucket.mtus += 1;
             steps.push(projected);
@@ -137,6 +147,7 @@ impl View {
                 sell_kwh: round2(day.sell_kwh),
                 buy_kwh: round2(day.buy_kwh),
                 pv_kwh: round2(day.pv_kwh),
+                shared_kwh: round2(day.shared_kwh),
                 net_czk: round2(day.net_czk),
                 ..day
             })
@@ -181,6 +192,8 @@ fn project(step: &PlanStep, zone: &TimeZone) -> ViewStep {
         price_sell: round3(step.price_sell.get()),
         price_buy: round3(step.price_buy.get()),
         pv_kw: round2(step.pv_kw.get()),
+        home_kw: round2(step.home_kw.get()),
+        shared_kwh: round3(step.shared_kwh.get()),
         ac_kw: round2(ac_kw),
         command_kw: round2(command_kw),
         kind,
