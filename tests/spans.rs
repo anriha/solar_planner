@@ -4,7 +4,7 @@ use solar_controller::map::{self, RegisterMap};
 use solar_controller::spans::{self, ReadSpan};
 
 // The poll-cycle layout constant: bridge gaps up to this many dead registers.
-// Rationale (plan.md gotchas): at 9600 8N1 a dead reg costs ~2.3 ms of response
+// Rationale: at 9600 8N1 a dead reg costs ~2.3 ms of response
 // payload vs ~35-50 ms fixed per extra FC03 request. With G=8 the embedded map
 // yields 12 spans; without bridging it would be 37 requests per cycle.
 const MERGE_GAP: u16 = 8;
@@ -112,7 +112,7 @@ fn embedded_map_respects_chunk_limit() {
 
 #[test]
 fn embedded_map_matches_plan_layout() {
-    // The contract against plan.md's poll-cycle enumeration (12 FC03 spans
+    // The contract against the measured poll-cycle layout (12 FC03 spans
     // incl. control read-backs; 99-191 and 586-679 chunked at <= 64). Any
     // map edit that changes the layout must update this - and the timing
     // estimate.

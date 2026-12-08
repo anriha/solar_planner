@@ -24,7 +24,7 @@ fn approx(a: f64, b: f64) -> bool {
 }
 
 // ---- canned vectors from the 2026-09-27 mbpoll captures ----
-// Pair orders per the re-probe: the original plan.md capture listed
+// Pair orders per the re-probe: the first capture listed
 // (534,535) transposed; rated power (12 kW on a 12K) is the independent
 // anchor that settles base_word = low.
 

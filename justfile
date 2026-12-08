@@ -1,4 +1,4 @@
-# Deye solar bridge - build / deploy / probe recipes (plan.md Task 0.2).
+# Deye solar bridge - build / deploy / probe recipes.
 # Pi coordinates live here, not scattered through recipes or the code.
 
 pi_host := "konazumi@100.64.0.9"

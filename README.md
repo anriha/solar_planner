@@ -29,8 +29,12 @@ model/house/    fit.py: refits that profile from the flat's meter history throug
 custom_components/solar_bridge/   the Home Assistant integration
 systemd/        the user unit for the Pi
 tests/          integration tests + the pinned /plan.json fixture
-plan.md         the engineering journal: decisions, measurements, gotchas
 ```
+
+The design record — decisions, measurements, gotchas — lives in the wiki
+(`solar-planner-design`, `solar-planner-runtime`, `deye-solar-system`,
+`deye-inverter-energy-model`), not here. The repository carries only what
+building, testing and operating the bridge needs.
 
 ## Build, test, deploy
 

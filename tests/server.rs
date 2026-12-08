@@ -1,6 +1,5 @@
-//! End-to-end test of the WS surface (plan.md Task 2.1 expected outcome,
-//! automated): hello + stream, ping/pong, cmd -> ack + broadcast push,
-//! persistence, auth rejection.
+//! End-to-end test of the WS surface: hello + stream, ping/pong, cmd -> ack +
+//! broadcast push, persistence, auth rejection.
 
 use std::{sync::Arc, time::Duration};
 

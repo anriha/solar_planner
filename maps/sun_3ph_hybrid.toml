@@ -8,7 +8,7 @@
 # Deye's official 3-phase protocol doc), cross-checked against
 # kellerza/sunsynk three_phase_common.py / three_phase_lv.py.
 # Entries marked VERIFIED were value-checked on this hardware 2026-09-27/28
-# (mbpoll captures, plan.md "Verified on hardware").
+# from mbpoll captures.
 #
 # Decoding contract:
 #   value = (raw - offset) * scale        # temperatures: offset 1000, scale 0.1
