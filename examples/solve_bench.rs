@@ -171,7 +171,8 @@ fn main() {
                 / energy_step)
                 .floor() as usize
                 + 1;
-            let actions = ((12.0 / action_step).floor() as usize) * 2 + 1;
+            // Idle and the sleep, then both ladders.
+            let actions = ((12.0 / action_step).floor() as usize) * 2 + 2;
 
             // Warm up: first touch, cache, and the terminal row.
             let first = solve(&problem).expect("live problem is feasible");
