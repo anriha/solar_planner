@@ -81,9 +81,13 @@ pub struct Slot {
     /// Forecast PV production on the DC side during this MTU — array output, before any
     /// conversion. Every AC-side quantity is produced through a [`Params`] path curve.
     pub pv_kw: DcKw,
-    /// The plant's own AC consumption during this MTU — the inverter standby (107 W at the
-    /// ČEZ meter) plus the ~10 W Pi, **0.117 kW** and effectively constant. **Not the
-    /// house**: it sits behind its own meter, so its consumption never enters the
+    /// The plant's own **AC** consumption during this MTU: what the meter carries while the
+    /// inverter is awake, measured 76 W over six December nights (register 607, and the
+    /// 8-hour import counter agrees: 0.600 kWh). The inverter's DC-side draw is separate and
+    /// comes out of the pack ([`Params::pack_idle_kw`]); the on-site computer is on another
+    /// supply and stays up through a sleep, so it is not here.
+    ///
+    /// **Not the house**: it sits behind its own meter, so its consumption never enters the
     /// transition; it enters only through the sharing revenue.
     pub load_kw: AcKw,
     /// Expected import of the flat behind its own meter during this MTU, kW AC, from the
@@ -113,6 +117,15 @@ pub enum Action {
     /// No grid-facing target: PV covers the site load, the surplus charges the pack,
     /// a shortfall discharges it.
     Idle,
+    /// Put the inverter to sleep: nothing crosses the meter, the pack pays its own
+    /// [`Params::standby_asleep_pack_kw`] draw, and any PV is wasted. Offered as an action
+    /// only where the plant can actually sleep, because the saving that pays for it is the
+    /// awake standby the MTU would otherwise buy.
+    ///
+    /// The sleep is not terminal and carries no dwell: the plant is woken by the next MTU
+    /// that plans something else, with the wake lead the actuator writes. A short run is
+    /// therefore allowed here and trimmed there, where the wake latency is known.
+    Off,
     /// Export `kw` of AC from the site (cap written to `max_sell_power`). PV serves the
     /// site load and this target first; the remainder comes out of the pack.
     Export { kw: AcKw },
@@ -122,13 +135,14 @@ pub enum Action {
 }
 
 impl Action {
-    /// The same decision as the wire tag: `idle` | `export` | `import`.
+    /// The same decision as the wire tag: `idle` | `off` | `export` | `import`.
     ///
     /// Every surface that shows a decision (the plan projection, the Prometheus exposition)
     /// needs this string, and each one had its own `match` until 2026-11-09.
     pub fn kind(&self) -> &'static str {
         match self {
             Action::Idle => "idle",
+            Action::Off => "off",
             Action::Export { .. } => "export",
             Action::Import { .. } => "import",
         }
@@ -138,7 +152,7 @@ impl Action {
     /// exports, negative imports. The single flip point for every consumer.
     pub fn signed_kw(&self) -> f64 {
         match self {
-            Action::Idle => 0.0,
+            Action::Idle | Action::Off => 0.0,
             Action::Export { kw } => kw.get(),
             Action::Import { kw } => -kw.get(),
         }
@@ -416,7 +430,8 @@ pub struct Share {
 /// values. The pack's own loss (voltage + coulombic, ~91 % round trip) is **folded into**
 /// the three paths that charge or discharge it, because `E` is SOC × capacity — cell
 /// energy — and there is no battery stage of its own. Nothing here includes the inverter
-/// standby: that is [`Slot::load_kw`], charged separately at 0.117 kW.
+/// standby: [`Slot::load_kw`] carries the AC half the meter sees and
+/// [`Params::pack_idle_kw`] the DC half taken from the pack.
 ///
 /// The terminal-to-terminal ratio in the Deye's daily counters (`battery_discharge_today /
 /// battery_charge_today`, 0.918–0.932) is the **pack alone** and is not a consistency check
@@ -426,6 +441,24 @@ pub struct Share {
 pub struct Params {
     /// Nominal pack energy (boot config; reg 102 = 628 Ah at ~51.2 V ≈ 32 kWh).
     pub capacity_kwh: DcKwh,
+    /// The pack's own draw **while the inverter is awake**, kWh/h: its DC-side electronics
+    /// (control board, relays, fans) run off the pack even when the grid carries the AC
+    /// side. Measured median 55 W over six December nights (register 590), cross-checked by
+    /// the discharge counter's 0.4–0.5 kWh per 8-hour night. The efficiency curves are
+    /// standby-free, so this is the only place that draw is charged.
+    ///
+    /// Zero in the ideal fixtures: every flow test asserts the conversion path, and a
+    /// constant 55 W would make each expected number an offset from it.
+    pub pack_idle_kw: DcKw,
+    /// The pack's own draw **while the inverter is asleep**, or `None` when the plant may
+    /// not sleep. Offering [`Action::Off`] is the same decision as having a number for it,
+    /// so the action set and the physics cannot disagree.
+    ///
+    /// Measured 22 W over the 2026-11-27/28 off window (grid meter 0 W, load port 0 W,
+    /// 16.7 h, discharge counter +0.3 kWh). The site's own computer is on another supply
+    /// and keeps running, which is why the asleep grid import is zero rather than a
+    /// smaller standby.
+    pub standby_asleep_pack_kw: Option<DcKw>,
     /// Single AC interface rating (boot config). Bounds export, import, charge and
     /// discharge alike — the inverter has one rating, not four. It bounds the plant's
     /// **total** AC, PV included, which is why the ladder tops out here.
@@ -534,6 +567,9 @@ pub enum Reason {
     /// Selling the energy above the reserve target to open headroom before the next PV
     /// window ([`Reserve`]) — the deadline, not the price, is why this MTU sells.
     ReserveHeadroom { over_kwh: DcKwh },
+    /// The plant is asleep: nothing this MTU could earn is worth the AC standby the awake
+    /// plant would import while doing it. `avoided_ac_kw` is that standby.
+    Sleep { avoided_ac_kw: AcKw },
     /// Nothing to trade this MTU.
     Idle,
 }
@@ -551,6 +587,7 @@ impl Reason {
             Reason::BuyBelowFutureValue { .. } => "buy_below_future_value",
             Reason::HoldForLater { .. } => "hold_for_later",
             Reason::ReserveHeadroom { .. } => "reserve_headroom",
+            Reason::Sleep { .. } => "sleep",
             Reason::Idle => "idle",
         }
     }
@@ -581,6 +618,9 @@ impl Reason {
                 "reserve: {:.1} kWh of headroom before the next PV window",
                 over_kwh
             ),
+            Reason::Sleep { avoided_ac_kw } => {
+                format!("asleep: {:.2} kW of standby avoided", avoided_ac_kw)
+            }
             Reason::Idle => "idle".to_string(),
         }
     }
@@ -804,10 +844,16 @@ fn money(
         - curtailment_price * flow.curtailed_kwh
 }
 
-/// Every action the planner may command, `Idle` first so ties resolve toward doing nothing.
+/// Every action the planner may command: `Idle` first so ties resolve toward doing nothing,
+/// then the sleep, then the two grid-facing ladders. The sleep is offered only when the
+/// plant has a model for it ([`Params::standby_asleep_pack_kw`]), which is the same switch
+/// the operator uses to forbid it.
 fn action_set(params: &Params) -> Vec<Action> {
     let ladder = ActionLadder::new(params);
     let mut actions = vec![Action::Idle];
+    if params.standby_asleep_pack_kw.is_some() {
+        actions.push(Action::Off);
+    }
     actions.extend(
         ladder
             .export_levels()
@@ -976,8 +1022,9 @@ pub fn build_value_table(problem: &Problem) -> Result<ValueTable, PlanError> {
             for &action in &actions {
                 let flow = next_energy_hours(energy, slot, action, params, hours);
 
-                // Never export out of the floor. Serving the site load below it is allowed:
-                // the 90 W standby is not worth buying from the grid at the floor.
+                // Never export out of the floor. An MTU that sells nothing may end under it:
+                // the pack's own draw is not worth buying back at the floor, and the plant
+                // does not stop for it.
                 if flow.energy_after_kwh < floor && flow.ac_out_kwh > AcKwh::ZERO {
                     continue;
                 }
@@ -1200,6 +1247,11 @@ fn explain(
             price_buy: slot.price_buy,
             marginal,
         },
+        // The sleep is not a price decision: the MTU has nothing worth the standby, which
+        // is the AC import the awake plant would pay whatever it did.
+        Action::Off => Reason::Sleep {
+            avoided_ac_kw: slot.load_kw,
+        },
         Action::Export { kw } if kw > AcKw::ZERO => {
             if export_price > marginal {
                 Reason::PriceAboveStoredValue {
@@ -1291,8 +1343,12 @@ pub struct Flow {
 ///    with whatever room the PV charge left; the charger's own 185 A limit
 ///    ([`Params::grid_charge_max_kw`]) applies. Only the part that lands in the pack is
 ///    billed, so a full pack costs nothing to have "offered" a charge it refused.
-/// 5. The plant's own ~0.117 kW standby is already inside [`Slot::load_kw`]; there is no
-///    separate idle term.
+/// 5. The plant's own AC standby is [`Slot::load_kw`] and enters the routing above like
+///    any other site load; its DC-side draw is [`Params::pack_idle_kw`] and leaves the pack
+///    whatever the action does, including a sleep.
+///
+/// `Off` is the one exception to the order: nothing is routed at all. The plant sleeps, the
+/// array's output is refused, and only [`Params::standby_asleep_pack_kw`] leaves the pack.
 ///
 /// The result is **not clamped** — `solve` clamps to the energy grid. It reports the
 /// metered AC and the next state; the pack's own net in/out flow is `E` minus
@@ -1314,15 +1370,34 @@ pub fn next_energy_hours(
     // smallest interval the plan can represent.
     let hours = Hours::new(hours.get().max(1.0 / 3600.0));
 
+    // The sleeping plant: no AC at all, the pack pays only its own idle draw, and every
+    // kWh the array makes is refused. Nothing else happens, so this is a complete flow.
+    //
+    // A plant without that draw in its model must not be asked to sleep: the action set
+    // never offers it (`standby_asleep_pack_kw` is `None`), and a direct caller asking
+    // anyway gets the literal "off" behaviour with a free pack, not a silent hold.
+    if let Action::Off = action {
+        let asleep = params
+            .standby_asleep_pack_kw
+            .unwrap_or(DcKw::ZERO);
+        let pv_ac = params.pv_to_grid.through(slot.pv_kw);
+        return Flow {
+            energy_after_kwh: energy_kwh - asleep * hours,
+            ac_out_kwh: AcKwh::ZERO,
+            ac_in_kwh: AcKwh::ZERO,
+            curtailed_kwh: pv_ac * hours,
+        };
+    }
+
     // What the plant must put on the AC bus this MTU: its own consumption plus whatever the
     // action asks of the meter. The inverter's single rating bounds the sum.
     let target = match action {
         Action::Export { kw } => kw,
-        Action::Idle | Action::Import { .. } => AcKw::ZERO,
+        Action::Idle | Action::Off | Action::Import { .. } => AcKw::ZERO,
     };
     let bought = match action {
         Action::Import { kw } => kw,
-        Action::Idle | Action::Export { .. } => AcKw::ZERO,
+        Action::Idle | Action::Off | Action::Export { .. } => AcKw::ZERO,
     };
     let demand = (slot.load_kw + target).min(params.max_power_kw);
 
@@ -1354,15 +1429,34 @@ pub fn next_energy_hours(
     // must not be credited to the plan.
     let pv_overflow = match action {
         Action::Import { .. } => AcKw::ZERO,
-        Action::Idle | Action::Export { .. } => (spill_ac - pv_export).max(AcKw::ZERO),
+        // `Off` returned above; it never runs this routing.
+        Action::Idle | Action::Off | Action::Export { .. } => {
+            (spill_ac - pv_export).max(AcKw::ZERO)
+        }
     };
 
     // A purchase covers what PV left of the load, before the pack is touched at all.
     let uncovered = (demand - pv_to_load - pv_export).max(AcKw::ZERO);
-    let from_import = bought.min(uncovered);
+    let purchase_to_load = bought.min(uncovered);
+
+    // Who carries the site load. A **hold and a buy** run the plant on the grid: the actuator
+    // writes the hold's TOU target at the ceiling, and with the measured SOC below it that
+    // target holds the pack and lets the meter supply the load (measured 2026-12-06, six
+    // nights: 76 W of import and 55 W out of the pack, the pack's own electronics). Only a
+    // **sale** draws the load from the pack, because there the pack is already the source.
+    //
+    // This is not cosmetic. Modeled the other way a hold looks free and drains the pack by
+    // the site load instead of by its own draw, so every night would be planned as a
+    // battery-fed one and the plan would miss the import it actually pays.
+    let grid_carries_load = !matches!(action, Action::Export { .. });
+    let from_import = if grid_carries_load {
+        uncovered
+    } else {
+        purchase_to_load
+    };
 
     // The pack covers the remainder of the demand, bounded by its discharge limit and by
-    // what it holds.
+    // what it holds. On a hold or a buy the remainder is zero: the grid took it.
     let shortfall = (uncovered - from_import).max(AcKw::ZERO);
     let from_pack = params
         .battery_to_grid
@@ -1377,7 +1471,7 @@ pub fn next_energy_hours(
         .max(DcKw::ZERO)
         .min((headroom - pv_charge * hours).max(DcKwh::ZERO) / hours)
         .min(params.grid_charge_max_kw);
-    let purchase_spare = (bought - from_import).max(AcKw::ZERO);
+    let purchase_spare = (bought - purchase_to_load).max(AcKw::ZERO);
     let grid_charge = params
         .grid_to_battery
         .through(purchase_spare)
@@ -1407,11 +1501,17 @@ pub fn next_energy_hours(
     let overflow_room = (params.max_power_kw - other_ac).max(AcKw::ZERO);
     let curtailed_kw = match action {
         Action::Import { .. } => spill_ac,
-        Action::Idle | Action::Export { .. } => (pv_overflow - overflow_room).max(AcKw::ZERO),
+        // `Off` returned above; it cannot reach this arithmetic.
+        Action::Idle | Action::Off | Action::Export { .. } => {
+            (pv_overflow - overflow_room).max(AcKw::ZERO)
+        }
     };
 
     Flow {
-        energy_after_kwh: energy_kwh + to_pack * hours - from_pack * hours,
+        // The pack's own draw leaves with the commanded flows: it is taken whether the
+        // plant trades or not, so it is neither a demand the grid covers nor a sale.
+        energy_after_kwh: energy_kwh + to_pack * hours - from_pack * hours
+            - params.pack_idle_kw * hours,
         ac_out_kwh: ac_out * hours,
         // Everything the meter supplied: the part that went straight to the bus because the
         // site load needed it, plus the part the charger actually took.
@@ -1448,6 +1548,8 @@ mod tests {
             battery_discharge_max_kw: DcKw::new(10.24),
             battery_charge_max_kw: DcKw::new(10.24),
             grid_charge_max_kw: DcKw::new(9.472),
+            pack_idle_kw: DcKw::ZERO,
+            standby_asleep_pack_kw: None,
             pv_to_battery: EfficiencyCurve::flat(1.0),
             pv_to_grid: EfficiencyCurve::flat(1.0),
             battery_to_grid: EfficiencyCurve::flat(1.0),
@@ -2163,20 +2265,40 @@ mod tests {
                 < 1e-9
         );
 
-        // Idle, no PV, load 1 kW for 1 h: the load leaves the pack as AC / η. Ideal
-        // curves hide that, so both cases are pinned.
+        // Idle, no PV, load 1 kW for 1 h: the **grid** carries the load, not the pack. A
+        // hold writes its TOU target at the ceiling, and with the measured SOC below it that
+        // target holds the pack (measured 2026-12-06: 76 W imported, 55 W out of the pack).
+        // So the meter shows the load and the pack does not move for it.
         let flow = next_energy(DcKwh::new(20.0), &slot(0.0, 1.0), Action::Idle, &lossy);
         assert!(
-            (flow.energy_after_kwh - DcKwh::new(20.0 - 1.0 / 0.9))
-                .abs()
-                .get()
-                < 1e-9,
-            "the load must be paid for in pack-side kWh: got {}",
+            (flow.ac_in_kwh - AcKwh::new(1.0)).abs().get() < 1e-9,
+            "the hold's load must be imported: got {}",
+            flow.ac_in_kwh
+        );
+        assert!(
+            (flow.ac_out_kwh - AcKwh::ZERO).abs().get() < 1e-9,
+            "nothing is sold: got {}",
+            flow.ac_out_kwh
+        );
+        assert!(
+            (flow.energy_after_kwh - DcKwh::new(20.0)).abs().get() < 1e-9,
+            "a hold leaves the pack where it was: got {}",
             flow.energy_after_kwh
         );
 
-        let flow = next_energy(DcKwh::new(20.0), &slot(0.0, 1.0), Action::Idle, &params());
-        assert!((flow.energy_after_kwh - DcKwh::new(19.0)).abs().get() < 1e-9);
+        // The same MTU as a sell: now the load does come out of the pack, because a sale
+        // runs the plant off the battery.
+        let flow = next_energy(
+            DcKwh::new(20.0),
+            &slot(0.0, 1.0),
+            Action::Export { kw: AcKw::new(0.0) },
+            &lossy,
+        );
+        assert!(
+            (flow.energy_after_kwh - DcKwh::new(20.0 - 1.0 / 0.9)).abs().get() < 1e-9,
+            "a sell pays for the load in pack-side kWh: got {}",
+            flow.energy_after_kwh
+        );
     }
 
     #[test]
@@ -2775,6 +2897,161 @@ mod tests {
                 "home {home}: {shared} beat the market {market}"
             );
         }
+    }
+
+    // The sleep, as measured on the plant (six December nights and the 2026-11-27/28 off
+    // window): awake costs 76 W of import and 55 W out of the pack, asleep costs 22 W out
+    // of the pack and no import at all.
+    fn standby_params() -> Params {
+        Params {
+            pack_idle_kw: DcKw::new(0.055),
+            standby_asleep_pack_kw: Some(DcKw::new(0.022)),
+            ..params()
+        }
+    }
+
+    /// The same model with the terminal value below the night buy price, so the horizon does
+    /// not end in a terminal arbitrage: buying against `T` is a buy, not a sleep.
+    fn night_params() -> Params {
+        Params {
+            terminal: TerminalValue {
+                czk_per_kwh: CzkPerKwh::new(4.0),
+            },
+            ..standby_params()
+        }
+    }
+
+    /// Dark hours with the plant's own AC draw and a night import price.
+    fn night_hours(count: usize, price_sell: f64, price_buy: f64) -> Vec<Slot> {
+        (0..count)
+            .map(|i| Slot {
+                mtu: Mtu {
+                    start: T0 + i as i64 * HOUR,
+                    hours: Hours::new(1.0),
+                },
+                price_sell: CzkPerKwh::new(price_sell),
+                price_buy: CzkPerKwh::new(price_buy),
+                pv_kw: DcKw::ZERO,
+                load_kw: AcKw::new(0.076),
+                home_kw: AcKw::ZERO,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_dark_night_sleeps_and_saves_the_import_it_stops_paying() {
+        let plan = solve(&problem(night_hours(8, 3.0, 6.0), 0.5, night_params())).expect("solve");
+        let actions: Vec<Action> = plan.steps.iter().map(|step| step.action).collect();
+        assert!(
+            actions.iter().all(|action| *action == Action::Off),
+            "every dark hour should sleep: {actions:?}"
+        );
+        let first = &plan.steps[0];
+        assert!(first.ac_kwh.is_zero(), "a sleep imports nothing: {}", first.ac_kwh);
+        assert!(
+            (first.battery_out_kwh.get() - 0.022).abs() < 1e-9,
+            "only the pack's own draw leaves: {}",
+            first.battery_out_kwh
+        );
+        assert!(
+            first.net_czk.get().abs() < 1e-9,
+            "a sleep costs no meter money: {}",
+            first.net_czk
+        );
+
+        // The same night awake is a hold, and a hold pays for its import.
+        let awake = solve(&problem(
+            night_hours(8, 3.0, 6.0),
+            0.5,
+            Params {
+                terminal: TerminalValue {
+                    czk_per_kwh: CzkPerKwh::new(4.0),
+                },
+                ..params()
+            },
+        ))
+        .expect("solve");
+        assert!(
+            awake.steps.iter().all(|step| step.action == Action::Idle),
+            "without a sleep the night is a hold"
+        );
+        assert!(
+            (awake.steps[0].net_czk.get() + 0.076 * 6.0).abs() < 1e-9,
+            "a hold pays 76 W at the night price: {}",
+            awake.steps[0].net_czk
+        );
+    }
+
+    #[test]
+    fn a_hold_pays_its_import_and_leaves_the_pack_to_its_own_draw() {
+        let flow = next_energy(
+            DcKwh::new(16.0),
+            &night_hours(1, 3.0, 6.0)[0],
+            Action::Idle,
+            &standby_params(),
+        );
+        assert!(
+            (flow.ac_in_kwh.get() - 0.076).abs() < 1e-9,
+            "the hold imports the load: {}",
+            flow.ac_in_kwh
+        );
+        assert!(
+            (flow.energy_after_kwh.get() - (16.0 - 0.055)).abs() < 1e-9,
+            "only its own draw leaves the pack: {}",
+            flow.energy_after_kwh
+        );
+    }
+
+    #[test]
+    fn the_sleep_refuses_the_pv_and_takes_only_its_own_draw() {
+        let mut slot = night_hours(1, 3.0, 6.0)[0].clone();
+        slot.pv_kw = DcKw::new(2.0);
+        let flow = next_energy(DcKwh::new(16.0), &slot, Action::Off, &standby_params());
+        assert!(flow.ac_out_kwh.is_zero());
+        assert!(flow.ac_in_kwh.is_zero());
+        assert!(
+            (flow.curtailed_kwh.get() - 2.0).abs() < 1e-9,
+            "the array's whole output is refused: {}",
+            flow.curtailed_kwh
+        );
+        assert!((flow.energy_after_kwh.get() - (16.0 - 0.022)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_sale_keeps_the_plant_awake() {
+        // Buy one hour, sell the next: the pack is worked, so neither MTU may sleep.
+        let plan = solve(&problem(night_hours(2, 9.0, 6.0), 0.5, night_params())).expect("solve");
+        let actions: Vec<Action> = plan.steps.iter().map(|step| step.action).collect();
+        assert!(
+            actions.iter().all(|action| *action != Action::Off),
+            "a 9 CZK/kWh hour is not a night to sleep through: {actions:?}"
+        );
+        assert!(
+            matches!(plan.steps[1].action, Action::Export { .. }),
+            "the sale lands in the 9 CZK hour: {:?}",
+            plan.steps[1].action
+        );
+    }
+
+    #[test]
+    fn forecast_pv_keeps_the_plant_awake() {
+        let mut slots = night_hours(3, 3.0, 6.0);
+        for slot in &mut slots {
+            slot.pv_kw = DcKw::new(1.0);
+        }
+        let plan = solve(&problem(slots, 0.5, night_params())).expect("solve");
+        assert!(
+            !matches!(plan.steps[0].action, Action::Off),
+            "a kWh of PV is worth more later than the standby it would cost to keep the unit up"
+        );
+    }
+
+    #[test]
+    fn the_sleep_is_offered_only_when_the_plant_has_a_model_for_it() {
+        assert!(!action_set(&params()).contains(&Action::Off));
+        assert!(action_set(&standby_params()).contains(&Action::Off));
+        assert_eq!(Action::Off.kind(), "off");
+        assert_eq!(Action::Off.signed_kw(), 0.0);
     }
 
     #[test]

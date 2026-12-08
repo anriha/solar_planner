@@ -29,10 +29,11 @@ REASON_TEXT = {
     "buy_below_future_value": "buy below future value",
     "hold_for_later": "holding for a better price",
     "reserve_headroom": "opening headroom for the next solar window",
+    "sleep": "asleep, standby avoided",
     "idle": "nothing to trade",
 }
 
-ACTION_TEXT = {"export": "Sell", "import": "Buy", "idle": "Hold"}
+ACTION_TEXT = {"export": "Sell", "import": "Buy", "idle": "Hold", "off": "Sleep"}
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,8 @@ class Segment:
     def summary(self) -> str:
         if self.kind == "idle":
             return "Hold"
+        if self.kind == "off":
+            return "Sleep"
         return f"{ACTION_TEXT.get(self.kind, self.kind)} {self.metered_kw:.1f} kW"
 
     @property

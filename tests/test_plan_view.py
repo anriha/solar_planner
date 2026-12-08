@@ -214,3 +214,37 @@ class TimelineTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SleepTest(unittest.TestCase):
+    """The `off` action: a dark hour the plant spends asleep."""
+
+    def _sleep(self, start: int) -> dict:
+        step = {
+            "mtu": {"start": start, "hours": 0.25},
+            "action": {"kind": "off"},
+            "battery_out_kwh": 0.0055,
+            "ac_kwh": 0.0,
+            "energy_after_kwh": 21.4,
+            "net_czk": 0.0,
+            "reason": {"kind": "sleep"},
+        }
+        return step
+
+    def test_a_sleep_is_one_run_and_reads_as_sleep(self) -> None:
+        runs = plan_view.segments(
+            plan(self._sleep(T0), self._sleep(T0 + 900), step(T0 + 1800, "idle", 0, 0, 21.4, "idle"))
+        )
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(runs[0].kind, "off")
+        self.assertEqual(runs[0].summary, "Sleep")
+        self.assertEqual(runs[0].mtus, 2)
+        self.assertEqual(runs[0].price_czk_per_kwh, None)
+        self.assertIn("asleep, standby avoided", runs[0].description)
+        self.assertEqual(runs[1].summary, "Hold")
+
+    def test_a_sleep_sells_and_buys_nothing_in_the_day_totals(self) -> None:
+        runs = plan_view.segments(plan(self._sleep(T0), self._sleep(T0 + 900)))
+        for day in plan_view.by_day(runs, timezone(timedelta(hours=1))):
+            self.assertEqual(day["sell_kwh"], 0.0)
+            self.assertEqual(day["buy_kwh"], 0.0)

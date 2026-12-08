@@ -333,6 +333,24 @@ pub struct Directives {
     /// when every day saturates. `serde(default)` for old files.
     #[serde(default)]
     pub reserve_headroom_kwh: f64,
+    /// May the planner put the inverter to sleep? Default **off**: a deploy that hands the
+    /// planner a bus handle still never switches the plant off until an operator says so.
+    /// Switching it off also wakes a sleeping plant on the next tick.
+    ///
+    /// This is the same switch that offers [`crate::planner::Action::Off`] to the DP: a plan
+    /// may not command a sleep the actuator is not allowed to execute.
+    #[serde(default)]
+    pub standby_enabled: bool,
+    /// Shortest sleep worth executing, minutes. A plan that sleeps for less is run as a
+    /// hold: the wake costs minutes and the saving per quarter hour is pennies, so the trim
+    /// keeps the hardware out of that trade. Only ever turns off into on.
+    #[serde(default = "default_standby_min_off_min")]
+    pub standby_min_off_min: f64,
+    /// How long before the first awake MTU the inverter is switched back on, seconds.
+    /// Measured 2026-11-28: the plant drew nothing at 08:57 and produced 95 W of PV at
+    /// 08:58, so the unit is up within minutes; 600 s covers a cold start with margin.
+    #[serde(default = "default_standby_wake_lead_s")]
+    pub standby_wake_lead_s: f64,
     /// The four conversion paths the DP prices. Each is a list of editable
     /// `(power, efficiency)` points; see [`PathCurve`]. `serde(default)` carries the
     /// measured curves into a `directives.json` written before they were configurable.
@@ -376,6 +394,14 @@ fn default_share_key() -> Percent {
     Percent::try_from(100.0).expect("static bound")
 }
 
+fn default_standby_min_off_min() -> f64 {
+    30.0
+}
+
+fn default_standby_wake_lead_s() -> f64 {
+    600.0
+}
+
 
 impl Default for Directives {
     fn default() -> Self {
@@ -402,6 +428,9 @@ impl Default for Directives {
             energy_step_kwh: 0.32,
             action_step_kw: 1.2,
             reserve_headroom_kwh: 0.0,
+            standby_enabled: false,
+            standby_min_off_min: default_standby_min_off_min(),
+            standby_wake_lead_s: default_standby_wake_lead_s(),
             pv_to_battery: default_pv_to_battery(),
             pv_to_grid: default_pv_to_grid(),
             battery_to_grid: default_battery_to_grid(),
@@ -606,6 +635,20 @@ impl Directives {
             "reserve_headroom_kwh" => set(
                 &mut self.reserve_headroom_kwh,
                 number_in(&value, name, 0.0..=crate::planner::CAPACITY_KWH)?,
+            ),
+            "standby_enabled" => {
+                let new = value
+                    .as_bool()
+                    .ok_or_else(|| invalid(name, "expected true/false"))?;
+                set(&mut self.standby_enabled, new)
+            }
+            "standby_min_off_min" => set(
+                &mut self.standby_min_off_min,
+                number_in(&value, name, 0.0..=240.0)?,
+            ),
+            "standby_wake_lead_s" => set(
+                &mut self.standby_wake_lead_s,
+                number_in(&value, name, 0.0..=1_800.0)?,
             ),
             _ => return Err(ApplyError::Unknown(name.to_string())),
         };
@@ -1098,6 +1141,27 @@ pub fn directive_schema() -> serde_json::Value {
             unit: Some("kWh"),
             step: Some(0.5),
             label: Some("Solar-window headroom reserve"),
+        },
+        DirectiveSpec::Bool {
+            name: "standby_enabled",
+        },
+        DirectiveSpec::Number {
+            name: "standby_min_off_min",
+            min: 0.0,
+            max: 240.0,
+            nullable: false,
+            unit: Some("min"),
+            step: Some(5.0),
+            label: Some("Shortest useful sleep"),
+        },
+        DirectiveSpec::Number {
+            name: "standby_wake_lead_s",
+            min: 0.0,
+            max: 1_800.0,
+            nullable: false,
+            unit: Some("s"),
+            step: Some(30.0),
+            label: Some("Wake lead before the first awake MTU"),
         },
     ];
     specs.extend(curve_specs());

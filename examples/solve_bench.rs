@@ -60,6 +60,8 @@ fn live_params(action_step_kw: f64, energy_step_kwh: f64) -> Params {
         energy_step_kwh: DcKwh::new(energy_step_kwh),
         action_step_kw: AcKw::new(action_step_kw),
         reserve_headroom_kwh: DcKwh::ZERO,
+        pack_idle_kw: DcKw::new(0.055),
+        standby_asleep_pack_kw: Some(DcKw::new(0.022)),
         share: None,
         terminal: TerminalValue {
             czk_per_kwh: CzkPerKwh::new(7.974),

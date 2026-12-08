@@ -147,3 +147,21 @@ fn a_140_mtu_frame_stays_under_90_kb() {
         .len();
     assert!(len < 90_000, "plan frame grew to {len} bytes");
 }
+
+#[test]
+fn a_sleep_is_an_off_action_with_no_kw_and_its_own_reason() {
+    // The HA sensor reads `action.kind` and `action.kw` beside it. A sleep has no power
+    // field at all, which is the same shape `idle` has: the view keys on the tag.
+    let mut sleep = step(T0, Action::Off);
+    sleep.ac_kwh = AcKwh::ZERO;
+    sleep.net_czk = Czk::ZERO;
+    sleep.reason = Reason::Sleep {
+        avoided_ac_kw: AcKw::new(0.076),
+    };
+
+    let json = serde_json::to_value(&sleep).expect("steps always serialise");
+    assert_eq!(json["action"], serde_json::json!({"kind": "off"}));
+    assert_eq!(json["reason"]["kind"], "sleep");
+    assert_eq!(json["reason"]["avoided_ac_kw"], 0.076);
+    assert_eq!(sleep.action.signed_kw(), 0.0);
+}

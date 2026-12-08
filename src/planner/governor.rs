@@ -54,13 +54,16 @@ pub struct GovernorParams {
 /// the boundary, and a planned sell still drains it.
 const SPILL_MARGIN_PCT: f64 = 0.5;
 
-/// Decide from the measured SOC and whether the plan is already selling.
+/// Decide from the measured SOC and whether the plan already moves the pack away from the
+/// ceiling.
 ///
-/// `plan_selling` is true when the plan's current MTU commands a positive export: a sell
-/// drains the pack, which is always allowed (it moves SOC away from the ceiling, never past
-/// it). The governor only overrides commands that would charge or hold at the ceiling.
-pub fn decide(soc_pct: f64, plan_selling: bool, p: &GovernorParams) -> Govern {
-    if soc_pct >= p.soc_ceiling_pct - SPILL_MARGIN_PCT && !plan_selling {
+/// `plan_leaves_ceiling` is true when the plan's current MTU commands a positive export or a
+/// sleep. A sell drains the pack, which is always allowed (it moves SOC away from the
+/// ceiling, never past it), and a sleep cannot charge it at all: the spill exists to stop a
+/// hold charging past the ceiling, and there is no hold to stop when the unit is dark. The
+/// governor only overrides commands that would charge or hold at the ceiling.
+pub fn decide(soc_pct: f64, plan_leaves_ceiling: bool, p: &GovernorParams) -> Govern {
+    if soc_pct >= p.soc_ceiling_pct - SPILL_MARGIN_PCT && !plan_leaves_ceiling {
         return Govern::Spill;
     }
     Govern::FollowPlan
@@ -95,6 +98,7 @@ mod tests {
         // A sell drains the pack, so it never charges past the ceiling.
         assert_eq!(decide(80.0, true, &params()), Govern::FollowPlan);
     }
+
 
     #[test]
     fn above_the_ceiling_a_hold_spills_to_stop_further_charge() {

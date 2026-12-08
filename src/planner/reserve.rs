@@ -170,6 +170,8 @@ mod tests {
             battery_discharge_max_kw: DcKw::new(10.24),
             battery_charge_max_kw: DcKw::new(10.24),
             grid_charge_max_kw: DcKw::new(9.472),
+            pack_idle_kw: DcKw::ZERO,
+            standby_asleep_pack_kw: None,
             pv_to_battery: EfficiencyCurve::flat(1.0),
             pv_to_grid: EfficiencyCurve::flat(1.0),
             battery_to_grid: EfficiencyCurve::flat(1.0),

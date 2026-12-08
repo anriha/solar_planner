@@ -17,9 +17,11 @@ use kameo::Actor;
 use kameo::actor::ActorRef;
 use kameo::message::Message;
 use kameo::prelude::Context;
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 use crate::bus::{BusActor, WriteRegister};
+use crate::decode::Value;
 use crate::directives::{Directives, DirectivesActor, GetCurrent, PathCurve};
 use crate::planner::actuator::{self, ActuatorParams};
 use crate::planner::forecast::PvSource;
@@ -39,10 +41,22 @@ use crate::units::{AcKw, CzkPerKwh, DcKw, DcKwh, Quantity};
 /// The pack's two rates are **policy** now (`Directives::battery_discharge_kw` /
 /// `battery_charge_kw`), not constants; this charger ceiling is still hardware.
 const GRID_CHARGE_MAX_KW: f64 = 9.472;
-/// The plant's own AC draw: inverter standby (86.8 W inverter-metered, 107.4 W at the ČEZ
-/// meter once the +20.7 W meter offset is applied) plus the ~10 W Pi on the load port.
-/// The efficiency curves are standby-free, so this is the only place the standby is charged.
-const PLANT_LOAD_KW: f64 = 0.117;
+/// The plant's own **AC** draw while the inverter is awake: what the meter carries,
+/// measured 76 W over six December nights (register 607; the 8-hour import counter agrees
+/// at 0.600 kWh). The pack's own 55 W is separate ([`PACK_IDLE_KW`]) — it does not cross
+/// the meter. The on-site computer sits on another supply and keeps running while the
+/// plant sleeps, so it is not part of this number.
+const PLANT_LOAD_KW: f64 = 0.076;
+/// The pack's own draw while the inverter is awake, kW DC. Measured median 55 W (register
+/// 590) and 0.4–0.5 kWh per 8-hour night on the discharge counter.
+const PACK_IDLE_KW: f64 = 0.055;
+/// The pack's own draw while the inverter is asleep, kW DC. Measured 22 W over the
+/// 2026-11-27/28 off window, with the grid meter and the load port both at zero.
+const STANDBY_ASLEEP_PACK_KW: f64 = 0.022;
+/// Measured PV above which a planned sleep is vetoed, W. The array's first light is tens of
+/// watts, so this only fires when the forecast said dark and the plant disagrees by an
+/// order of magnitude — the case a sleeping unit cannot see for itself.
+const SLEEP_PV_VETO_W: f64 = 200.0;
 /// Bootstrap terminal value, used until the price cache has produced a measured one.
 const TERMINAL_CZK_PER_KWH: f64 = BOOTSTRAP_TERMINAL_CZK_PER_KWH;
 
@@ -89,6 +103,11 @@ pub fn device_params(directives: &Directives, terminal: TerminalValue) -> Params
         battery_discharge_max_kw: DcKw::new(directives.battery_discharge_kw),
         battery_charge_max_kw: DcKw::new(directives.battery_charge_kw),
         grid_charge_max_kw: DcKw::new(GRID_CHARGE_MAX_KW),
+        pack_idle_kw: DcKw::new(PACK_IDLE_KW),
+        // The same switch the operator uses to forbid sleeping: no number, no Off action.
+        standby_asleep_pack_kw: directives
+            .standby_enabled
+            .then(|| DcKw::new(STANDBY_ASLEEP_PACK_KW)),
         pv_to_battery: curve(&directives.pv_to_battery),
         pv_to_grid: curve(&directives.pv_to_grid),
         battery_to_grid: curve(&directives.battery_to_grid),
@@ -133,13 +152,15 @@ pub fn bootstrap_terminal() -> TerminalValue {
     }
 }
 
-/// The actuator's slice of policy: the SOC band it may write into the TOU targets, and the
-/// pack charge rate its current register may not exceed.
+/// The actuator's slice of policy: the SOC band it may write into the TOU targets, the pack
+/// charge rate its current register may not exceed, and the sleep trim.
 pub fn actuator_params(directives: &Directives) -> ActuatorParams {
     ActuatorParams {
         soc_floor_pct: directives.soc_floor.get(),
         soc_ceiling_pct: directives.soc_ceiling.get(),
         battery_charge_kw: directives.battery_charge_kw,
+        min_off_min: directives.standby_min_off_min,
+        wake_lead_s: directives.standby_wake_lead_s,
     }
 }
 
@@ -175,6 +196,24 @@ pub fn horizon_params(directives: &Directives) -> HorizonParams {
 /// touch it" is a property of two inputs rather than of a call site tucked into `cycle`.
 pub fn writes_allowed(directives: &Directives, link_ok: bool) -> bool {
     directives.actuator_enabled && link_ok
+}
+
+/// Whether the inverter's switch reads as off. An unreadable register counts as **on**: the
+/// safe reading, because it forbids a sleep the planner cannot verify.
+fn switch_off(observed: &BTreeMap<String, Value>) -> bool {
+    matches!(observed.get("inverter_onoff"), Some(Value::Number(raw)) if *raw == 0.0)
+}
+
+/// The array's measured DC output, W. Strings the bridge has not decoded yet contribute
+/// nothing, so a half-filled snapshot can never talk the planner out of a sleep.
+fn measured_pv_w(observed: &BTreeMap<String, Value>) -> f64 {
+    ["pv1_power", "pv2_power"]
+        .iter()
+        .filter_map(|name| match observed.get(*name) {
+            Some(Value::Number(w)) => Some(*w),
+            _ => None,
+        })
+        .sum()
 }
 
 /// One planning cycle.
@@ -231,7 +270,7 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
     async fn write_targets(
         &self,
         targets: &[actuator::Target],
-        observed: &std::collections::BTreeMap<String, crate::decode::Value>,
+        observed: &BTreeMap<String, Value>,
         force: bool,
     ) -> bool {
         let Some(bus) = &self.bus else {
@@ -291,7 +330,7 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
     async fn apply(
         &self,
         plan: &Plan,
-        observed: &std::collections::BTreeMap<String, crate::decode::Value>,
+        observed: &BTreeMap<String, Value>,
         directives: &Directives,
         now: i64,
         soc_pct: f64,
@@ -303,17 +342,34 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
         // solved intent; the override is logged here and belongs in the ledger (board-aru) as
         // a plan-vs-actual deviation. Headroom is not the governor's business any more: it is
         // a boundary in the solve, so the sale that opens it was priced before the deadline.
-        let plan_selling = matches!(
-            plan.steps.first().map(|step| step.action),
-            Some(Action::Export { kw }) if kw.get() > 0.0
-        );
-        let desired = match governor::decide(soc_pct, plan_selling, &governor_params(directives)) {
+        // A sell and a sleep both leave the ceiling alone: the first discharges the pack,
+        // the second cannot charge it, so the spill has nothing to stop in either.
+        let plan_leaves_ceiling = match plan.steps.first().map(|step| step.action) {
+            Some(Action::Export { kw }) => kw.get() > 0.0,
+            Some(Action::Off) => true,
+            _ => false,
+        };
+        let mut desired = match governor::decide(soc_pct, plan_leaves_ceiling, &governor_params(directives))
+        {
             governor::Govern::Spill => {
                 eprintln!("[governor] SOC {soc_pct:.1}% at ceiling; spill (hold + export surplus)");
                 actuator::spill_desired(now, &params)
             }
-            governor::Govern::FollowPlan => actuator::desired(plan, now, &params),
+            governor::Govern::FollowPlan => {
+                actuator::desired_with(plan, now, &params, switch_off(observed))
+            }
         };
+        // The forecast can say "dark" while the array is already producing, and the planner
+        // cannot see a PV register that reads zero because the unit is asleep. A measured
+        // output the plan did not predict therefore vetoes the sleep: wake into a hold and
+        // let the next solve, which still prices the forecast, decide again.
+        let pv_w = measured_pv_w(observed);
+        if desired.sleep && pv_w > SLEEP_PV_VETO_W {
+            eprintln!(
+                "[planner] measured PV {pv_w:.0} W while the plan sleeps; waking into a hold"
+            );
+            desired = actuator::wake_desired(now, &params);
+        }
         if desired.charge_current_limited {
             eprintln!(
                 "[planner] grid charge {:.1} kW exceeds the {:.1} A charge limit; commanding {} A",

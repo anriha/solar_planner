@@ -94,6 +94,12 @@ pub struct ActuatorParams {
     /// plan is already bounded by it; this clamps the current register to the same rate so
     /// the charger is never asked for more than the operator allows.
     pub battery_charge_kw: f64,
+    /// `Directives::standby_min_off_min`: a planned sleep shorter than this is run as a
+    /// hold, because the wake costs minutes and the saving over a quarter hour is pennies.
+    pub min_off_min: f64,
+    /// `Directives::standby_wake_lead_s`: how long before the first awake MTU the switch is
+    /// turned back on. Measured 2026-11-28: the plant came up within about a minute.
+    pub wake_lead_s: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,8 +126,12 @@ pub struct Desired {
     /// above 1.5 kW happened in `selling_first` and no charge ever did.
     pub sell_from_pack: bool,
     /// PV export (`solar_sell`): true for a sell **and** for a hold, because a hold sells the
-    /// surplus the pack cannot take. Off for a grid-charge block, which curtails its surplus.
+    /// surplus the pack cannot take. Off for a grid-charge block, which curtails its surplus,
+    /// and off for a sleep, which has to be inert if the controller dies before the wake.
     pub sell_surplus: bool,
+    /// The inverter should be **asleep** (`inverter_onoff = 0`): true only for an `Off`
+    /// block, and written last so the plant goes dark already disarmed.
+    pub sleep: bool,
     pub max_sell_w: u16,
     pub grid_charge: bool,
     pub charge_current_a: u16,
@@ -143,20 +153,73 @@ pub struct Target {
     pub expect: Value,
 }
 
-/// What the plan wants, for the MTU sequence starting at `now`.
+/// What the plan wants, for the MTU sequence starting at `now`, assuming the inverter is
+/// awake. The live path is [`desired_with`], which reads the switch.
 pub fn desired(plan: &Plan, now: i64, params: &ActuatorParams) -> Desired {
+    desired_with(plan, now, params, false)
+}
+
+/// [`desired`] with the inverter's current switch state.
+///
+/// `asleep` does two things. A run is trimmed **before** it starts (the plant is awake and the
+/// plan asks for too short a sleep), never after, so a tick cannot wake the plant mid-run
+/// because the remaining piece looks short. And a plant that is dark while the plan wants it
+/// awake wakes into a hold first, so the next tick arms the plan against a unit that is up.
+pub fn desired_with(plan: &Plan, now: i64, params: &ActuatorParams, asleep: bool) -> Desired {
     let zone = prague().expect("the Prague zone is compiled in");
     // The six slots are one civil day. Segments after midnight belong to tomorrow's
     // schedule and must not be written as today's HH:MM (2026-11-06).
-    let segments = segments(&plan.steps, now, next_midnight(now, &zone));
+    let day_end = next_midnight(now, &zone);
+    let mut segments = segments(&plan.steps, now, day_end);
+
+    // Wake lead: the first awake segment is closer than the time the unit needs to come up.
+    // Switch on into a hold and leave the schedule for the boundary tick, so nothing is armed
+    // before the MTU it belongs to has started. Deliberately not gated on `asleep`: a sleep
+    // that the lead would cut short anyway (a few minutes before the boundary) is not worth
+    // starting, and the already-awake case is a no-op switch write.
+    if matches!(segments.first().map(|s| s.kind), Some(Kind::Off))
+        && let Some(next) = segments.get(1)
+        && next.start - now <= params.wake_lead_s as i64
+    {
+        return wake_desired(now, params);
+    }
+
+    // The plan wants the plant awake but it is still dark: the wake lead was missed (the
+    // plan changed late, the controller restarted, or a hand threw the switch). Wake into a
+    // hold and let the next tick arm the plan. Arming a unit that is still booting is how a
+    // sale starts minutes late on a mode nobody priced; a tick's delay costs one minute of
+    // the MTU and nothing else.
+    if asleep && !matches!(segments.first().map(|s| s.kind), Some(Kind::Off)) {
+        return wake_desired(now, params);
+    }
+
+    // A sleep shorter than the wake is worth is run as a hold. The remaining run is what
+    // matters: the plan does not carry the past, so the trim can only be applied at the
+    // start of a run, which is why `asleep` forbids it mid-run.
+    if !asleep
+        && let Some(first) = segments.first()
+        && first.kind == Kind::Off
+    {
+        let run_end = segments
+            .iter()
+            .skip(1)
+            .find(|segment| segment.kind != Kind::Off)
+            .map(|segment| segment.start)
+            .unwrap_or(day_end);
+        if (run_end - now) as f64 / 60.0 < params.min_off_min {
+            segments[0].kind = Kind::Hold;
+        }
+    }
 
     let current = segments.first().map(|s| s.kind).unwrap_or(Kind::Hold);
     // A hold is a decision about the **pack** ("do not discharge, do not buy"), never an
     // instruction to give the sun away — but it must not run `selling_first`, where the plant
     // sells the PV and leaves the pack flat (2026-11-07). Only a sell arms the pack's export.
     let sell_from_pack = matches!(current, Kind::Sell { .. });
-    // A hold still sells the surplus the pack cannot take; only a grid-charge block curtails.
+    // A hold still sells the surplus the pack cannot take; a grid-charge block curtails it,
+    // and a sleep has to be inert if the controller dies before the wake.
     let sell_surplus = matches!(current, Kind::Sell { .. } | Kind::Hold);
+    let sleep = matches!(current, Kind::Off);
 
     // Slot 1 is the segment the clock is inside; the rest are the ones after it. A segment
     // that has not been written yet keeps waiting — the tail of a long plan is not dropped,
@@ -202,6 +265,9 @@ pub fn desired(plan: &Plan, now: i64, params: &ActuatorParams) -> Desired {
                     kw,
                 )
             }
+            // The sleep is written **disarmed**: the plant goes dark with nothing armed, so
+            // a wake that outlives the controller finds a hold and no live export cap.
+            Kind::Off => (0, 0, false, 0, 0.0),
             // A hold exports whatever the pack cannot take, so the export cap is the interface
             // rating, not zero. Nothing leaves the pack: the slot's own power cap is 0 W, so this
             // number only lets the PV surplus through.
@@ -212,6 +278,7 @@ pub fn desired(plan: &Plan, now: i64, params: &ActuatorParams) -> Desired {
         blocks,
         sell_from_pack,
         sell_surplus,
+        sleep,
         max_sell_w: max_sell_w.min(MAX_SELL_W as u16),
         grid_charge: matches!(current, Kind::Buy { .. }),
         charge_current_a,
@@ -219,6 +286,50 @@ pub fn desired(plan: &Plan, now: i64, params: &ActuatorParams) -> Desired {
         charge_limit_a,
         charge_requested_kw,
     }
+}
+
+/// The plant is being woken ahead of its first awake MTU: switch it on into a hold with
+/// nothing armed, and let the boundary tick write the plan.
+///
+/// One wake lead of standby (about 0.1 CZK at the measured draw) buys the guarantee that the
+/// sale's MTU starts with the unit already producing, instead of losing the first minutes of
+/// it to a cold start.
+pub fn wake_desired(now: i64, params: &ActuatorParams) -> Desired {
+    let zone = prague().expect("the Prague zone is compiled in");
+    Desired {
+        blocks: ceiling_holds(now, &zone, params),
+        sell_from_pack: false,
+        sell_surplus: false,
+        sleep: false,
+        max_sell_w: 0,
+        grid_charge: false,
+        charge_current_a: 0,
+        charge_current_limited: false,
+        charge_limit_a: 0,
+        charge_requested_kw: 0.0,
+    }
+}
+
+/// Every slot held at the ceiling with a 0 W discharge cap, from the current grid step on.
+///
+/// The targets are identical, so a duplicate start near midnight is inert. Used by the
+/// governor's spill (which arms `selling_first` itself) and by the wake (which arms nothing).
+fn ceiling_holds(now: i64, zone: &TimeZone, params: &ActuatorParams) -> Vec<Block> {
+    let ceiling = params.soc_ceiling_pct.round().clamp(0.0, 100.0) as u8;
+    let mut blocks = Vec::with_capacity(SLOTS);
+    let mut start = on_grid(&hhmm(now, zone));
+    for _ in 0..SLOTS {
+        blocks.push(Block {
+            start: start.clone(),
+            soc: ceiling,
+            power_w: 0,
+            charge: Charge::Off,
+        });
+        start = bump(&start, SLOT_GRID_MINUTES)
+            .map(|start| on_grid(&start))
+            .unwrap_or_else(|| LAST_GRID_START.to_string());
+    }
+    blocks
 }
 
 /// The governor's spill: hold the pack at the ceiling and export PV surplus.
@@ -231,26 +342,13 @@ pub fn desired(plan: &Plan, now: i64, params: &ActuatorParams) -> Desired {
 /// step onward; the targets are identical, so a duplicate start near midnight is inert.
 pub fn spill_desired(now: i64, params: &ActuatorParams) -> Desired {
     let zone = prague().expect("the Prague zone is compiled in");
-    let ceiling = params.soc_ceiling_pct.round().clamp(0.0, 100.0) as u8;
-    let mut blocks = Vec::with_capacity(SLOTS);
-    let mut start = on_grid(&hhmm(now, &zone));
-    for _ in 0..SLOTS {
-        blocks.push(Block {
-            start: start.clone(),
-            soc: ceiling,
-            power_w: 0,
-            charge: Charge::Off,
-        });
-        start = bump(&start, SLOT_GRID_MINUTES)
-            .map(|start| on_grid(&start))
-            .unwrap_or_else(|| LAST_GRID_START.to_string());
-    }
     Desired {
-        blocks,
+        blocks: ceiling_holds(now, &zone, params),
         // selling_first: the pack may reach the meter, but the 0 W slot caps block discharge
         // and the ceiling target holds it. PV surplus exports through solar_sell/max_sell.
         sell_from_pack: true,
         sell_surplus: true,
+        sleep: false,
         max_sell_w: MAX_SELL_W as u16,
         grid_charge: false,
         charge_current_a: 0,
@@ -306,10 +404,13 @@ enum Kind {
     Sell { kw: f64 },
     Buy { kw: f64 },
     Hold,
+    /// The inverter is switched off: a hold's slot settings with the switch at zero.
+    Off,
 }
 
 fn kind_of(step: &PlanStep) -> Kind {
     match step.action {
+        Action::Off => Kind::Off,
         Action::Export { kw } if kw.get() > 0.0 => Kind::Sell { kw: kw.get() },
         Action::Import { kw } if kw.get() > 0.0 => Kind::Buy { kw: kw.get() },
         _ => Kind::Hold,
@@ -344,6 +445,14 @@ fn block(start: String, kind: Kind, params: &ActuatorParams) -> Block {
             soc: ceiling,
             power_w: 0,
             charge: Charge::Grid,
+        },
+        // The sleep writes a hold's slots: inert while the unit is dark, and a hold rather
+        // than a sell if the switch is turned back on by something that is not the planner.
+        Kind::Off => Block {
+            start,
+            soc: ceiling,
+            power_w: 0,
+            charge: Charge::Off,
         },
     }
 }
@@ -385,7 +494,7 @@ fn same_actions(a: Kind, b: Kind) -> bool {
     match (a, b) {
         (Kind::Sell { kw }, Kind::Sell { kw: other }) => (kw - other).abs() < 1e-9,
         (Kind::Buy { kw }, Kind::Buy { kw: other }) => (kw - other).abs() < 1e-9,
-        (Kind::Hold, Kind::Hold) => true,
+        (Kind::Hold, Kind::Hold) | (Kind::Off, Kind::Off) => true,
         _ => false,
     }
 }
@@ -427,6 +536,13 @@ pub fn targets(desired: &Desired) -> Vec<Target> {
         write: serde_json::json!(value),
         expect: Value::Text(label.to_string()),
     };
+
+    // The switch, in the same spirit as the mode rule below: on **first** so the unit is
+    // booting while the schedule is written, off **last** so it goes dark already disarmed.
+    // `writes_for` diffs it away when it already agrees, which is every ordinary tick.
+    if !desired.sleep {
+        out.push(switch("inverter_onoff", true));
+    }
 
     // The slots: the mode must never be armed against the previous schedule.
     out.push(switch("tou_enabled", true));
@@ -486,6 +602,12 @@ pub fn targets(desired: &Desired) -> Vec<Target> {
         // Disarmed first: nothing can leave the pack while the slots are rewritten.
         out.insert(0, mode);
     }
+    if desired.sleep {
+        // Dark last: the mode is disarmed, the caps are zero and the slots are holds, so a
+        // wake that happens without the planner (a manual switch, a firmware restart) finds
+        // nothing armed.
+        out.push(switch("inverter_onoff", false));
+    }
     out
 }
 
@@ -512,6 +634,10 @@ pub fn disarm_globals() -> Vec<Target> {
         expect: Value::Number(if on { 1.0 } else { 0.0 }),
     };
     vec![
+        // Awake first: the safe state is a live plant holding its pack, never a sleeping
+        // one. Every path that disarms — refused write, planner off, disarm, shutdown,
+        // stale plan — is therefore also a wake, which is what keeps a sleep recoverable.
+        switch("inverter_onoff", true),
         Target {
             name: "work_mode".to_string(),
             write: serde_json::json!(WORK_MODE_ZERO_EXPORT_LOAD),
@@ -678,6 +804,8 @@ mod tests {
             soc_floor_pct: 20.0,
             soc_ceiling_pct: 80.0,
             battery_charge_kw: 10.24,
+            min_off_min: 30.0,
+            wake_lead_s: 600.0,
         }
     }
 
@@ -1123,6 +1251,132 @@ mod tests {
         );
     }
 
+    // The sleep. The plant is dark: nothing armed, the switch written last, and the slots
+    // left as a hold so a wake that outlives the controller finds no live export.
+    #[test]
+    fn a_sleep_goes_dark_disarmed_with_the_switch_written_last() {
+        let desired = desired(&plan(vec![Action::Off]), T0, &params());
+        assert!(desired.sleep);
+        assert!(!desired.sell_from_pack);
+        assert!(!desired.sell_surplus);
+        assert_eq!(desired.max_sell_w, 0, "a sleep has no export cap to live with");
+        assert_eq!(desired.blocks[0].soc, 80);
+        assert_eq!(desired.blocks[0].power_w, 0);
+        assert_eq!(desired.blocks[0].charge, Charge::Off);
+
+        let targets = targets(&desired);
+        let last = targets.last().expect("non-empty");
+        assert_eq!(last.name, "inverter_onoff");
+        assert_eq!(last.write, serde_json::json!(false));
+        // The mode is disarmed before the switch, so the plant goes dark already safe.
+        assert_eq!(targets[0].name, "work_mode");
+        assert_eq!(
+            targets[0].expect,
+            Value::Text("zero_export_load".into())
+        );
+        assert!(
+            !targets
+                .iter()
+                .any(|target| target.name == "inverter_onoff" && target.write != serde_json::json!(false)),
+            "exactly one switch target, and it is off"
+        );
+    }
+
+    #[test]
+    fn the_wake_lead_switches_on_before_the_first_awake_mtu() {
+        // Off until 00:30, then a sell. Ten minutes before the boundary there is just time
+        // to boot, so the tick wakes into a hold and leaves the sale to the boundary tick.
+        let plan = plan_at(
+            T0,
+            vec![
+                Action::Off,
+                Action::Off,
+                Action::Export { kw: AcKw::new(6.0) },
+            ],
+        );
+        let early = desired_with(&plan, T0 + 1100, &params(), true);
+        assert!(early.sleep, "ten minutes out is still too early");
+
+        let waking = desired_with(&plan, T0 + 1200, &params(), true);
+        assert!(!waking.sleep);
+        assert_eq!(
+            waking.max_sell_w, 0,
+            "waking into a hold arms no export cap"
+        );
+        assert!(!waking.sell_surplus);
+        let targets = targets(&waking);
+        assert_eq!(targets[0].name, "work_mode");
+        let switch = targets
+            .iter()
+            .find(|target| target.name == "inverter_onoff")
+            .expect("the switch is written");
+        assert_eq!(switch.write, serde_json::json!(true));
+    }
+
+    #[test]
+    fn a_sleep_shorter_than_the_trim_is_run_as_a_hold() {
+        // One quarter hour off before a hold: below the 30-minute trim, so no cycle.
+        let desired = desired(
+            &plan_at(T0, vec![Action::Off, Action::Idle, Action::Idle]),
+            T0,
+            &params(),
+        );
+        assert!(!desired.sleep, "fifteen minutes is not worth a wake");
+        assert!(
+            !targets(&desired)
+                .iter()
+                .any(|target| target.name == "inverter_onoff" && target.write == serde_json::json!(false)),
+            "the switch is never told to go dark"
+        );
+    }
+
+    #[test]
+    fn a_sleep_long_enough_to_pay_for_itself_is_kept() {
+        let desired = desired(
+            &plan_at(
+                T0,
+                vec![
+                    Action::Off,
+                    Action::Off,
+                    Action::Off,
+                    Action::Idle,
+                ],
+            ),
+            T0,
+            &params(),
+        );
+        assert!(desired.sleep, "three quarters of an hour clears the trim");
+    }
+
+    #[test]
+    fn a_dark_plant_with_an_awake_plan_wakes_into_a_hold_before_arming_it() {
+        // A missed wake lead: the plan is already inside a sell MTU, the switch is still
+        // off. The tick wakes into a hold; the next one arms the sale with the unit up.
+        let desired = desired_with(
+            &plan(vec![Action::Export { kw: AcKw::new(6.0) }]),
+            T0,
+            &params(),
+            true,
+        );
+        assert!(!desired.sleep);
+        assert_eq!(desired.max_sell_w, 0, "nothing is armed on the wake tick");
+        assert!(!desired.sell_from_pack);
+        let switch = targets(&desired)
+            .into_iter()
+            .find(|target| target.name == "inverter_onoff")
+            .expect("the switch is written");
+        assert_eq!(switch.write, serde_json::json!(true));
+    }
+
+    #[test]
+    fn an_asleep_plant_is_not_woken_by_a_short_remainder() {
+        // Already dark and the plan's current step is off: the trim must not cut the run it
+        // is already inside, or the plant would wake every tick.
+        let plan = plan_at(T0, vec![Action::Off, Action::Off, Action::Idle]);
+        let desired = desired_with(&plan, T0 + 900, &params(), true);
+        assert!(desired.sleep, "the remaining quarter hour is not a reason to wake");
+    }
+
     #[test]
     fn the_disarm_state_sells_nothing_and_holds_every_slot() {
         let targets = disarm_targets();
@@ -1155,8 +1409,11 @@ mod tests {
                 Value::Text("off".into())
             );
         }
-        // The safe state is written before anything else in the list.
-        assert_eq!(targets[0].name, "work_mode");
+        // The safe state wakes first, then disarms: a sleeping plant has to come back
+        // before anything else, and the mode is disarmed before the switch could matter
+        // (a wake must never find an armed mode).
+        assert_eq!(targets[0].name, "inverter_onoff");
+        assert_eq!(targets[1].name, "work_mode");
     }
 
     #[test]

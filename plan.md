@@ -1495,3 +1495,69 @@ expected allocation with the EDC settlement per day (not per MTU: rule phase off
 prices every kWh at výkup and overstates the shared part (`board-5fo`, sharing-adjusted rule
 or a labelled variant). The `share_value_czk` composition is accepted as-is; the first
 vyhodnocení only has to confirm that `A = min(D, I)` lands in practice.
+
+## Inverter sleep (2026-12-09)
+
+**D1. A sleep is a DP action, not a post-processing rule.** `Action::Off`, one more level in
+the same ladder loop, no dwell state. A dark MTU is not automatically a sleep: a negative buy
+price pays the plant to import, and a marginal PV forecast can be worth more than the standby.
+The plan's net also has to carry the saving, or the ledger books it as forecast error. The
+leeway lives in the actuator (D3), where the wake latency is known.
+
+**D2. The model underneath it was wrong in the same place, and is fixed.** Measured 2026-12-06
+over six nights (registers 607 and 590, cross-checked by the 8-hour counters): awake, a hold
+imports **76 W** and takes **55 W** out of the pack; asleep (2026-11-27/28, 16.7 h) the meter
+reads 0 W and the pack 22 W. Before this the plant was one `load_kw = 0.117 kW` constant at
+`price_buy`, and the transition served the site load **from the pack** on an `Idle` — so a night
+was planned as free and battery-fed while the plant was paying for it and holding the pack.
+Three changes: `Slot::load_kw` is the meter's 0.076; `Params::pack_idle_kw` is the DC side,
+0.055, taken whatever the action does; and a hold or a buy imports the load while only a sale
+draws it from the pack. The night now costs what it costs, and the planned SOC falls by 55 W,
+not 131 W.
+
+The off window itself: every register answered while dark (SOC 20 %, pack 21–23 W, PV 0, load
+port 0) and `solar_state_age_seconds` stayed at 3 s, so the bus and the switch are usable from
+the loop. SOC did not move across 16.7 h while the discharge counter moved 0.3 kWh; frozen or
+BMS-rounded, the whole error is under one 0.32 kWh energy level. Wake measured 2026-11-28:
+PV 0 W at 08:57, 95 W at 08:58 — minutes, which is why the lead is ten of them.
+
+**D3. The leeway is monotone toward ON.** `standby_wake_lead_s` (600) switches the unit on into
+a hold before the first awake MTU, and nothing is armed on that tick. A sleep shorter than
+`standby_min_off_min` (30) is run as a hold, decided only at the start of a run: the plan does
+not carry the past, so `asleep` forbids cutting a run the plant is already inside. A missed lead
+— a restart, a late plan change, a hand on the switch — wakes into a hold and arms the plan on
+the next tick, one minute late rather than arming a booting inverter. The trim's worst-case
+error is 0.2 CZK per run, which is why it is not in the solver.
+
+**D4. The switch ordering mirrors the mode's.** On **first** (booting while the schedule is
+written), off **last** (dark already disarmed). `disarm_globals` carries on first, so every
+fail-closed path — refused write, planner off, disarm, shutdown, stale plan, `standby_enabled`
+switched off — is also a wake. A sleep writes `max_sell_power = 0` and `solar_sell = 0`, so a
+wake that outlives the controller finds a hold and not a live export cap.
+
+**D5. PV veto and governor.** Measured PV above 200 W vetoes a planned sleep: the unit cannot
+see its own array while dark, and an under-forecast morning is exactly the case the planner
+cannot observe. The governor's spill no longer overrides a sleep at the ceiling — a sleep cannot
+charge the pack, so there is nothing for the spill to stop.
+
+**D6. Directives.** `standby_enabled` (default **off**, and the same switch that offers `Off` to
+the solver: a plan may not command a sleep the actuator is told to refuse),
+`standby_min_off_min` 30, `standby_wake_lead_s` 600.
+
+**Worth.** 0.076 kW of import plus 0.033 kW of pack, about 0.76 CZK/h at a 7 CZK/kWh night
+import — 6–9 CZK a dark night, order 1000 CZK a year. The source of the standby is not a
+separate decision: a hold runs on the grid, a sell out of the pack, and the action already
+picks one; the model states that, it does not choose it.
+
+**Still needs the plant.** (a) Does the backup port drop on a sleep and is anything on it —
+2026-11-27 drew 22 W for 16.7 h, so probably empty; (b) does a stale `selling_first` survive a
+sleep and dump on wake (the 9.5 kW landmine); (c) does `80 = 0` hold over 48 h. Deployment is a
+separate go, and `standby_enabled` stays off until the watchdog (`board-ztl`) exists: a hung
+controller is the one failure the plant cannot recover from by itself.
+
+`cargo test` **263 passed / 0 failed / 3 ignored** (145 lib, 118 integration), Python 15 passed,
+clippy clean on the touched files. New tests: the dark night sleeps and saves the import it
+stops paying; a sale keeps it awake; forecast PV keeps it awake; the sleep writes the switch
+last and disarmed; the wake lead, the trim, the missed lead and the mid-run no-wake; the
+governor allows a sleep at the ceiling; the wire tag `off` and its `sleep` reason; the directive
+gate that offers `Off` only when the operator does; the HA "Sleep" wording.

@@ -304,7 +304,7 @@ fn corrupt_file_is_a_loud_error() {
 #[test]
 fn directive_schema_matches_frozen_contract() {
     // serde emits internally-tagged variants with alphabetically sorted keys
-    // (content buffering), so compare parsed JSON, not bytes. The first eighteen entries
+    // (content buffering), so compare parsed JSON, not bytes. The first twenty-one entries
     // are the policy scalars; the rest are the four curves in CURVE_NAMES order, five
     // points × (power, efficiency) each.
     let actual: serde_json::Value =
@@ -330,6 +330,9 @@ fn directive_schema_matches_frozen_contract() {
             {"max":5.0,"min":0.05,"name":"energy_step_kwh","nullable":false,"type":"number","unit":"kWh"},
             {"max":5.0,"min":0.1,"name":"action_step_kw","nullable":false,"type":"number","unit":"kW"},
             {"label":"Solar-window headroom reserve","max":32.0,"min":0.0,"name":"reserve_headroom_kwh","nullable":false,"step":0.5,"type":"number","unit":"kWh"},
+            {"name":"standby_enabled","type":"bool"},
+            {"label":"Shortest useful sleep","max":240.0,"min":0.0,"name":"standby_min_off_min","nullable":false,"step":5.0,"type":"number","unit":"min"},
+            {"label":"Wake lead before the first awake MTU","max":1800.0,"min":0.0,"name":"standby_wake_lead_s","nullable":false,"step":30.0,"type":"number","unit":"s"},
             {"category":"config","group":"efficiency","label":"PV→battery 1 power","max":30.0,"min":0.0,"mode":"box","name":"pv_to_battery_p1_kw","nullable":false,"step":0.01,"type":"number","unit":"kW"},
             {"category":"config","group":"efficiency","label":"PV→battery 1 efficiency","max":100.0,"min":0.0,"mode":"box","name":"pv_to_battery_p1_pct","nullable":false,"step":0.1,"type":"number","unit":"%"},
             {"category":"config","group":"efficiency","label":"PV→battery 2 power","max":30.0,"min":0.0,"mode":"box","name":"pv_to_battery_p2_kw","nullable":false,"step":0.01,"type":"number","unit":"kW"},

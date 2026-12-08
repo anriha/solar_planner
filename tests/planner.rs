@@ -339,3 +339,31 @@ fn device_params_carry_the_battery_rate_limits() {
         "the two directions are independent"
     );
 }
+
+/// Sleeping is an operator switch, and the same switch decides whether the DP may even
+/// propose it: a plan must not command a sleep the actuator is told to refuse.
+#[test]
+fn device_params_offer_the_sleep_only_when_the_directive_allows_it() {
+    use solar_controller::planner::actor::{bootstrap_terminal, device_params};
+
+    let directives = Directives::default();
+    assert!(!directives.standby_enabled, "a fresh deploy never sleeps");
+    let params = device_params(&directives, bootstrap_terminal());
+    assert!(
+        params.standby_asleep_pack_kw.is_none(),
+        "no model, no Off action"
+    );
+    assert!(
+        (params.pack_idle_kw.get() - 0.055).abs() < 1e-12,
+        "the awake pack draw is a device fact, always priced"
+    );
+
+    let mut directives = Directives::default();
+    directives
+        .apply("standby_enabled", serde_json::json!(true))
+        .unwrap();
+    let params = device_params(&directives, bootstrap_terminal());
+    assert!(
+        (params.standby_asleep_pack_kw.expect("sleep model").get() - 0.022).abs() < 1e-12
+    );
+}
