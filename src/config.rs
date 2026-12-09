@@ -40,8 +40,8 @@ pub struct SiteConfig {
 impl Default for SiteConfig {
     fn default() -> Self {
         Self {
-            latitude: 50.3983,
-            longitude: 15.6456,
+            latitude: 50.398391,
+            longitude: 15.645536,
             declination: 37.0,
             azimuth: 200.0,
             kwp: 16.5,

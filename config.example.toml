@@ -7,8 +7,8 @@ token = ""
 
 [site]
 # The installed array: 16.5 kWp, tilt 37°, azimuth 200° (SSW), at the plant.
-latitude = 50.3983
-longitude = 15.6456
+latitude = 50.398391
+longitude = 15.645536
 declination = 37.0
 azimuth = 200.0
 kwp = 16.5

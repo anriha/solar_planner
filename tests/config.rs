@@ -61,8 +61,8 @@ fn the_default_site_is_the_installed_array() {
         "port=\"/dev/x\"\nbaud=9600\nslave=1\ninterval_secs=5\nbind=\"b\"\ntoken=\"t\"\n",
     )
     .unwrap();
-    assert_eq!(cfg.site.latitude, 50.3983);
-    assert_eq!(cfg.site.longitude, 15.6456);
+    assert_eq!(cfg.site.latitude, 50.398391);
+    assert_eq!(cfg.site.longitude, 15.645536);
     assert_eq!(cfg.site.declination, 37.0);
     assert_eq!(cfg.site.azimuth, 200.0);
     assert_eq!(cfg.site.kwp, 16.5);
@@ -71,6 +71,6 @@ fn the_default_site_is_the_installed_array() {
 #[test]
 fn the_example_carries_the_installed_array() {
     let cfg = config::load("config.example.toml").unwrap();
-    assert_eq!(cfg.site.latitude, 50.3983);
-    assert_eq!(cfg.site.longitude, 15.6456);
+    assert_eq!(cfg.site.latitude, 50.398391);
+    assert_eq!(cfg.site.longitude, 15.645536);
 }
