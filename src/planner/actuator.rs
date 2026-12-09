@@ -211,6 +211,43 @@ pub fn desired_with(plan: &Plan, now: i64, params: &ActuatorParams, asleep: bool
         }
     }
 
+    desired_from_segments(&segments, now, params)
+}
+
+/// The plan's sleep, contradicted by a measured PV output the forecast did not predict: run
+/// the current MTU as a **hold** and leave the schedule after it alone.
+///
+/// The substitution is the ordinary hold, not [`wake_desired`]. A hold runs
+/// `zero_export_load` with `solar_sell` on and the export cap at the interface rating, so PV
+/// charges the pack first and the surplus leaves. The inert wake is for a unit that has not
+/// booted, where arming anything is what a controller dying mid-wake would leave behind; a
+/// vetoed sleep is an awake unit with a live controller, and a `max_sell_power = 0` hold
+/// there curtails an array that is already producing — a pack at the ceiling can neither
+/// take the PV nor let it leave.
+///
+/// Only the current run of `Off` MTUs changes: consecutive sleeps merge into one segment, so
+/// the plant stays awake until the sleep it replaces ends, and a sale after it still starts
+/// on its own boundary. A later, separated `Off` keeps its slots; the switch follows the
+/// current segment, so the plant goes dark again when the next solve makes that segment the
+/// current one. A veto at or above the ceiling belongs to the governor's spill instead,
+/// because a hold there still charges PV past the ceiling; the caller asks the governor
+/// again once the sleep is no longer exempt.
+pub fn desired_vetoed(plan: &Plan, now: i64, params: &ActuatorParams) -> Desired {
+    let zone = prague().expect("the Prague zone is compiled in");
+    let day_end = next_midnight(now, &zone);
+    let mut segments = segments(&plan.steps, now, day_end);
+    if let Some(first) = segments.first_mut()
+        && first.kind == Kind::Off
+    {
+        first.kind = Kind::Hold;
+    }
+    desired_from_segments(&segments, now, params)
+}
+
+/// The [`Desired`] for a segment list the caller has already decided on: no wake lead, no
+/// sleep trim and no switch check. `segments[0]` is the MTU the clock is inside.
+fn desired_from_segments(segments: &[Segment], now: i64, params: &ActuatorParams) -> Desired {
+    let zone = prague().expect("the Prague zone is compiled in");
     let current = segments.first().map(|s| s.kind).unwrap_or(Kind::Hold);
     // A hold is a decision about the **pack** ("do not discharge, do not buy"), never an
     // instruction to give the sun away — but it must not run `selling_first`, where the plant
@@ -1280,6 +1317,49 @@ mod tests {
                 .any(|target| target.name == "inverter_onoff" && target.write != serde_json::json!(false)),
             "exactly one switch target, and it is off"
         );
+    }
+
+    // The PV veto. A planned sleep with the array already producing is run as the ordinary
+    // hold: it keeps its schedule, sells the surplus and never arms the pack's export.
+    #[test]
+    fn a_vetoed_sleep_is_a_hold_that_sells_the_surplus() {
+        let desired = desired_vetoed(&plan(vec![Action::Off]), T0, &params());
+        assert!(!desired.sleep, "the unit stays awake");
+        assert!(desired.sell_surplus, "the surplus may leave");
+        assert_eq!(
+            desired.max_sell_w, 12_000,
+            "the export cap is the interface rating, not zero"
+        );
+        assert!(!desired.sell_from_pack, "a hold never arms the pack's export");
+        assert_eq!(desired.blocks[0].soc, 80, "the hold targets the ceiling");
+        assert_eq!(desired.blocks[0].power_w, 0);
+        assert_eq!(desired.blocks[0].charge, Charge::Off);
+        let targets = targets(&desired);
+        assert_eq!(targets[0].name, "work_mode");
+        assert_eq!(targets[0].expect, Value::Text("zero_export_load".into()));
+    }
+
+    #[test]
+    fn a_vetoed_sleep_leaves_the_rest_of_the_schedule_armed() {
+        // Off into a sell: the sleep run becomes one hold, so the sale still starts on its
+        // own boundary instead of waiting for the next solve.
+        let plan = plan_at(
+            T0,
+            vec![
+                Action::Off,
+                Action::Off,
+                Action::Export { kw: AcKw::new(6.0) },
+            ],
+        );
+        let desired = desired_vetoed(&plan, T0, &params());
+        assert!(!desired.sleep);
+        assert_eq!(desired.blocks[0].start, "00:00");
+        assert_eq!(
+            desired.blocks[1].start, "00:30",
+            "the sale keeps its boundary"
+        );
+        assert_eq!(desired.blocks[1].power_w, 6000, "the sale's cap survives");
+        assert!(!desired.sell_from_pack, "the current block is still a hold");
     }
 
     #[test]

@@ -1445,6 +1445,20 @@ pub fn next_energy_hours(
     // nights: 76 W of import and 55 W out of the pack, the pack's own electronics). Only a
     // **sale** draws the load from the pack, because there the pack is already the source.
     //
+    // That is a consequence of the target, not of the work mode. The other TOU regime is
+    // measured and real: with the target at or below the SOC the load sits on the pack
+    // instead (2026-10-31: target lowered 100 → 13, grid 81 → 7 W, pack 82 W). Nothing this
+    // planner commands reaches it, which is why only one branch is modelled:
+    //   * a hold below the ceiling is grid-fed by the target it writes;
+    //   * a hold at or above the ceiling is replaced by the governor's spill, and
+    //     `selling_first` is grid-fed (measured 81-85 W);
+    //   * a planned sleep that a measured PV output vetoes becomes that same spill at the
+    //     ceiling, and a hold below it otherwise (see `PlannerActor`).
+    // The way in is a target written below the SOC by hand, which the next tick overwrites:
+    // that tick is a plan-vs-actual deviation for the ledger, not a case to price. Stating
+    // the invariant here is what keeps the actuator and the model on one number; the split
+    // between grid and pack standby inside either regime is still open (`board-3dx`).
+    //
     // This is not cosmetic. Modeled the other way a hold looks free and drains the pack by
     // the site load instead of by its own draw, so every night would be planned as a
     // battery-fed one and the plan would miss the import it actually pays.

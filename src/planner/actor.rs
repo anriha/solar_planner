@@ -216,6 +216,72 @@ fn measured_pv_w(observed: &BTreeMap<String, Value>) -> f64 {
         .sum()
 }
 
+/// What one tick decided to write, plus why a planned sleep was overridden.
+struct TickCommand {
+    desired: actuator::Desired,
+    /// The measured PV, W, that vetoed the plan's sleep this tick; `None` when the plan was
+    /// followed. Carried so the actor can log the veto once per episode: a wrong forecast
+    /// lasts until the next refresh (up to `FORECAST_TTL`), and a line per tick would bury
+    /// every other message the planner writes.
+    pv_veto_w: Option<f64>,
+}
+
+/// The registers this tick wants, given the plan and the measured state.
+///
+/// Pure, so the two overrides of the solved plan are testable without a bus.
+///
+/// 1. **The governor** keys on the measured SOC. A hold or a buy at the ceiling is replaced
+///    by the spill: the plant does not honour the plan's ceiling, a hold charges PV to
+///    BMS-full behind it (measured 2026-11-15, 80 → 100 % in 67 minutes). A sell drains the
+///    pack, which is always allowed; a sleep cannot charge it at all, so the spill has
+///    nothing to stop and the sleep is exempt.
+/// 2. **The PV veto** keys on the measured array. A planned sleep with PV above
+///    [`SLEEP_PV_VETO_W`] becomes a hold, because a unit that is up and producing is
+///    evidence the forecast was wrong, and curtailing that output is not what the sleep was
+///    for. The sleep's spill exemption does not survive the substitution: at or above the
+///    ceiling the veto is the spill, since a hold there charges PV past it.
+///
+/// Both overrides leave the published plan as the solved intent: what the plant does is the
+/// override, and the gap between the two is a plan-vs-actual deviation for the ledger.
+fn tick_command(
+    plan: &Plan,
+    observed: &BTreeMap<String, Value>,
+    directives: &Directives,
+    now: i64,
+    soc_pct: f64,
+) -> TickCommand {
+    let params = actuator_params(directives);
+    let ceiling_policy = governor_params(directives);
+    let plan_leaves_ceiling = match plan.steps.first().map(|step| step.action) {
+        Some(Action::Export { kw }) => kw.get() > 0.0,
+        Some(Action::Off) => true,
+        _ => false,
+    };
+    let mut desired = match governor::decide(soc_pct, plan_leaves_ceiling, &ceiling_policy) {
+        governor::Govern::Spill => {
+            eprintln!("[governor] SOC {soc_pct:.1}% at ceiling; spill (hold + export surplus)");
+            actuator::spill_desired(now, &params)
+        }
+        governor::Govern::FollowPlan => {
+            actuator::desired_with(plan, now, &params, switch_off(observed))
+        }
+    };
+    let pv_w = measured_pv_w(observed);
+    let pv_veto_w = (desired.sleep && pv_w > SLEEP_PV_VETO_W).then_some(pv_w);
+    if pv_veto_w.is_some() {
+        desired = actuator::desired_vetoed(plan, now, &params);
+        // The vetoed command is a hold, which leaves the ceiling no more than any other
+        // hold: ask the governor again with the sleep's exemption gone.
+        if matches!(
+            governor::decide(soc_pct, false, &ceiling_policy),
+            governor::Govern::Spill
+        ) {
+            desired = actuator::spill_desired(now, &params);
+        }
+    }
+    TickCommand { desired, pv_veto_w }
+}
+
 /// One planning cycle.
 pub struct Tick;
 
@@ -236,6 +302,9 @@ pub struct PlannerActor<P: PriceSource, F: PvSource> {
     /// boundary that lapses because the priced horizon stops before the next PV window is a
     /// silent hole in the invariant, so it says so once.
     reserve_armed: bool,
+    /// True while the previous tick overrode a planned sleep on measured PV. Transition-only
+    /// logging, for the same reason the reserve uses one.
+    pv_veto: bool,
 }
 
 impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
@@ -253,6 +322,7 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
             last_plan_at: None,
             armed: false,
             reserve_armed: false,
+            pv_veto: false,
         }
     }
 
@@ -328,48 +398,26 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
     /// followed by a [`Self::disarm`], not by leaving the mode where the batch happened to
     /// stop. A refused slot start is not one of those — see [`Self::write_targets`].
     async fn apply(
-        &self,
+        &mut self,
         plan: &Plan,
         observed: &BTreeMap<String, Value>,
         directives: &Directives,
         now: i64,
         soc_pct: f64,
     ) -> bool {
-        let params = actuator_params(directives);
-        // The governor enforces the ceiling on the measured SOC, independent of the plan's
-        // forecast-driven intent. A planned sell already drains the pack, so it is allowed;
-        // a hold or buy at the ceiling is replaced by a spill. The published plan stays the
-        // solved intent; the override is logged here and belongs in the ledger (board-aru) as
-        // a plan-vs-actual deviation. Headroom is not the governor's business any more: it is
-        // a boundary in the solve, so the sale that opens it was priced before the deadline.
-        // A sell and a sleep both leave the ceiling alone: the first discharges the pack,
-        // the second cannot charge it, so the spill has nothing to stop in either.
-        let plan_leaves_ceiling = match plan.steps.first().map(|step| step.action) {
-            Some(Action::Export { kw }) => kw.get() > 0.0,
-            Some(Action::Off) => true,
-            _ => false,
-        };
-        let mut desired = match governor::decide(soc_pct, plan_leaves_ceiling, &governor_params(directives))
+        let command = tick_command(plan, observed, directives, now, soc_pct);
+        if let Some(pv_w) = command.pv_veto_w
+            && !self.pv_veto
         {
-            governor::Govern::Spill => {
-                eprintln!("[governor] SOC {soc_pct:.1}% at ceiling; spill (hold + export surplus)");
-                actuator::spill_desired(now, &params)
-            }
-            governor::Govern::FollowPlan => {
-                actuator::desired_with(plan, now, &params, switch_off(observed))
-            }
-        };
-        // The forecast can say "dark" while the array is already producing, and the planner
-        // cannot see a PV register that reads zero because the unit is asleep. A measured
-        // output the plan did not predict therefore vetoes the sleep: wake into a hold and
-        // let the next solve, which still prices the forecast, decide again.
-        let pv_w = measured_pv_w(observed);
-        if desired.sleep && pv_w > SLEEP_PV_VETO_W {
-            eprintln!(
-                "[planner] measured PV {pv_w:.0} W while the plan sleeps; waking into a hold"
-            );
-            desired = actuator::wake_desired(now, &params);
+            let what = if command.desired.sell_from_pack {
+                "the ceiling spill"
+            } else {
+                "a hold that sells the surplus"
+            };
+            eprintln!("[planner] measured PV {pv_w:.0} W while the plan sleeps; running {what}");
         }
+        self.pv_veto = command.pv_veto_w.is_some();
+        let desired = command.desired;
         if desired.charge_current_limited {
             eprintln!(
                 "[planner] grid charge {:.1} kW exceeds the {:.1} A charge limit; commanding {} A",
@@ -601,6 +649,52 @@ pub async fn drive<P: PriceSource, F: PvSource>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::directives::Percent;
+    use crate::planner::{Mtu, PlanStep, Reason};
+    use crate::units::{AcKwh, Czk, Hours};
+
+    /// 2026-11-04T00:00 Prague, the same fixture instant the actuator tests use.
+    const T0: i64 = 1_793_746_800;
+
+    /// A plan of one 15-minute MTU per action.
+    fn plan(actions: Vec<Action>) -> Plan {
+        Plan {
+            computed_at: T0,
+            steps: actions
+                .into_iter()
+                .enumerate()
+                .map(|(index, action)| PlanStep {
+                    mtu: Mtu {
+                        start: T0 + index as i64 * 900,
+                        hours: Hours::new(0.25),
+                    },
+                    price_sell: CzkPerKwh::new(5.0),
+                    price_buy: CzkPerKwh::new(3.0),
+                    pv_kw: DcKw::ZERO,
+                    home_kw: AcKw::ZERO,
+                    action,
+                    battery_out_kwh: DcKwh::ZERO,
+                    ac_kwh: AcKwh::ZERO,
+                    shared_kwh: AcKwh::ZERO,
+                    energy_after_kwh: DcKwh::ZERO,
+                    net_czk: Czk::ZERO,
+                    marginal_czk_per_kwh: CzkPerKwh::new(5.0),
+                    reason: Reason::Idle,
+                })
+                .collect(),
+            expected_net_czk: Czk::ZERO,
+            horizon_end: T0 + 86_400,
+        }
+    }
+
+    /// The measured snapshot the decision reads back: the switch on, the array making `pv_w`.
+    fn observed(pv_w: f64) -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            ("inverter_onoff".to_string(), Value::Number(1.0)),
+            ("pv1_power".to_string(), Value::Number(pv_w)),
+            ("pv2_power".to_string(), Value::Number(0.0)),
+        ])
+    }
 
     // Each case removes exactly one of the two reasons a write may happen, so a guard that
     // quietly loses either one turns one of these red.
@@ -625,5 +719,94 @@ mod tests {
             !writes_allowed(&directives, false),
             "a dead link never writes, even with the switch on"
         );
+    }
+
+    // The PV veto through the decision the actor applies. Three regimes: a hold below the
+    // ceiling, the spill at it, and the plan followed because the array is dark.
+    #[test]
+    fn a_pv_vetoed_sleep_below_the_ceiling_runs_a_selling_hold() {
+        let command = tick_command(
+            &plan(vec![Action::Off]),
+            &observed(320.0),
+            &Directives::default(),
+            T0,
+            50.0,
+        );
+        assert_eq!(command.pv_veto_w, Some(320.0));
+        assert!(!command.desired.sleep, "the unit stays awake");
+        assert!(command.desired.sell_surplus, "the surplus may leave");
+        assert_eq!(
+            command.desired.max_sell_w, 12_000,
+            "the export cap is the interface rating, not zero"
+        );
+        assert!(!command.desired.sell_from_pack, "a hold never sells the pack");
+    }
+
+    #[test]
+    fn a_pv_vetoed_sleep_at_the_ceiling_spills() {
+        // The case the veto exists for: a full pack on a morning the forecast called dark.
+        // A hold there charges PV past the ceiling, so the veto is the spill instead.
+        let command = tick_command(
+            &plan(vec![Action::Off]),
+            &observed(320.0),
+            &Directives::default(),
+            T0,
+            85.0,
+        );
+        assert_eq!(command.pv_veto_w, Some(320.0));
+        assert!(command.desired.sell_from_pack, "the spill is selling_first");
+        assert!(command.desired.sell_surplus);
+        assert_eq!(command.desired.max_sell_w, 12_000);
+        assert!(
+            command
+                .desired
+                .blocks
+                .iter()
+                .all(|block| block.soc == 80 && block.power_w == 0),
+            "every slot at the ceiling with a 0 W cap: {:?}",
+            command.desired.blocks
+        );
+    }
+
+    #[test]
+    fn a_dark_sleep_is_kept_and_an_awake_plan_is_never_vetoed() {
+        let dark = tick_command(
+            &plan(vec![Action::Off]),
+            &observed(80.0),
+            &Directives::default(),
+            T0,
+            50.0,
+        );
+        assert_eq!(dark.pv_veto_w, None);
+        assert!(dark.desired.sleep);
+
+        // Awake plant, PV up: the plan is not a sleep, so there is nothing to veto.
+        let awake = tick_command(
+            &plan(vec![Action::Idle]),
+            &observed(320.0),
+            &Directives::default(),
+            T0,
+            50.0,
+        );
+        assert_eq!(awake.pv_veto_w, None);
+        assert!(!awake.desired.sleep);
+        assert_eq!(awake.desired.max_sell_w, 12_000, "a hold sells its surplus");
+    }
+
+    /// The model treats a hold as grid-fed *because* the actuator writes the hold's TOU
+    /// target at the ceiling: below it the target holds the pack and the meter carries the
+    /// load. A fractional directive is where the two could drift, since the register takes
+    /// whole percent and the solver keeps the fraction.
+    #[test]
+    fn the_written_hold_target_is_the_model_ceiling_rounded() {
+        let directives = Directives {
+            soc_ceiling: Percent::try_from(79.6).expect("in range"),
+            ..Directives::default()
+        };
+        let params = device_params(&directives, bootstrap_terminal());
+        let hold = actuator::desired(&plan(vec![Action::Idle]), T0, &actuator_params(&directives));
+        let written = f64::from(hold.blocks[0].soc) / 100.0;
+        assert_eq!(written, (params.soc_ceiling * 100.0).round() / 100.0);
+        assert_eq!(written, 0.8, "79.6 % is written as the whole percent 80");
     }
 }
