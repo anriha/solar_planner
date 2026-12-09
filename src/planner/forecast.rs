@@ -1,13 +1,13 @@
-//! forecast.solar: the seam and the type. The client, the hourly→quarter split and the
-//! calibration ratio land in their own slice.
+//! forecast.solar: the client and the published-interval → MTU split.
 //!
 //! # Contract
 //!
 //! PV is **DC** energy for one MTU — array output before any conversion. `Slot::pv_kw` is
 //! DC on purpose: every AC-side number is produced by a `Params` efficiency path. One
-//! array: 16.5 kWp, azimuth 200°, tilt 37°. The calibration ratio is applied at the
-//! source, so the DP only ever sees calibrated numbers.
+//! array: 16.5 kWp, azimuth 200°, tilt 37°. The calibration ratio is applied when the
+//! horizon is assembled, so the DP only ever sees calibrated numbers.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 
 use jiff::Timestamp;
@@ -20,6 +20,10 @@ use crate::units::{DcKwh, Hours};
 
 /// The estimate endpoint; the site is appended as path segments.
 const ESTIMATE: &str = "https://api.forecast.solar/estimate";
+
+/// The day-ahead MTU length. The forecast is coarser — one value per published interval —
+/// and every interval is spread onto this grid.
+const MTU_SECS: i64 = 900;
 
 /// Forecast PV for one MTU, DC, already calibrated.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -143,12 +147,19 @@ pub fn retry_at(headers: &reqwest::header::HeaderMap) -> Option<i64> {
         .map(|stamp| stamp.as_second())
 }
 
-/// Turns `result.watt_hours_period` into quarter-hour MTUs, calibrated.
+/// Turns `result.watt_hours_period` into quarter-hour MTUs.
 ///
-/// The API publishes **Wh per local hour** keyed by a wall-clock stamp
-/// (`"2026-11-06 08:00:00"`, occasionally with stray seconds, so only the hour is used).
-/// Each hour is spread evenly over its four quarters: the day-ahead grid is quarter-hour
-/// and a coarser forecast is not a reason to change that.
+/// The API publishes **Wh per interval, keyed by the interval's end**. Its documentation is
+/// explicit — the value is "for the period from last timestamp to the timestamp in the key" —
+/// and the body bears it out: `watt_hours_period[k]` is exactly
+/// `watt_hours[k] - watt_hours[previous]`. The key at `08:00` therefore carries the energy of
+/// `07:00..08:00`, not of `08:00..09:00`.
+///
+/// So the stamps are taken as instants, in order, and each value is spread over the MTUs its
+/// interval actually covers, pro rata by overlap. A full hour becomes four equal quarters;
+/// the sunrise and sunset keys are partial intervals and land only on the edge MTUs they
+/// touch, which is why the minutes of a stamp are kept rather than floored. The energy is
+/// conserved: the points sum to the day's total.
 pub fn parse_estimate(json: &str) -> Result<Vec<PvPoint>, ForecastError> {
     let doc: serde_json::Value =
         serde_json::from_str(json).map_err(|e| ForecastError::Parse(e.to_string()))?;
@@ -160,33 +171,69 @@ pub fn parse_estimate(json: &str) -> Result<Vec<PvPoint>, ForecastError> {
 
     let zone = TimeZone::get("Europe/Prague")
         .map_err(|e| ForecastError::Parse(format!("no Prague tz: {e}")))?;
-    let mut points = Vec::with_capacity(periods.len() * 4);
 
-    for (stamp, value) in periods {
-        let wh = value
-            .as_f64()
-            .ok_or_else(|| ForecastError::Parse(format!("non-numeric value at {stamp:?}")))?;
-        let hour = hour_start(stamp, &zone)?;
-        // Wh → kWh, then a quarter of the hour. Calibration is policy and is applied
-        // by the horizon, so the forecast client stays a pure reader.
-        let per_quarter = wh / 4000.0;
-        for quarter in 0..4 {
-            points.push(PvPoint {
-                mtu: Mtu {
-                    start: hour + quarter * 900,
-                    hours: Hours::new(0.25),
-                },
-                dc_kwh: DcKwh::new(per_quarter),
-            });
+    // Instant and Wh for every key. The order is the meaning: a key's interval starts at its
+    // predecessor, so the vector must be sorted even when the object's order already is.
+    let mut stamps = periods
+        .iter()
+        .map(|(stamp, value)| {
+            let wh = value
+                .as_f64()
+                .ok_or_else(|| ForecastError::Parse(format!("non-numeric value at {stamp:?}")))?;
+            Ok((instant(stamp, &zone)?, wh))
+        })
+        .collect::<Result<Vec<(i64, f64)>, ForecastError>>()?;
+    stamps.sort_by_key(|(at, _)| *at);
+
+    // Accumulated per MTU before conversion, so a boundary key and the hour before it add up
+    // instead of one overwriting the other.
+    let mut kwh: BTreeMap<i64, f64> = BTreeMap::new();
+    for pair in stamps.windows(2) {
+        let (from, _) = pair[0];
+        let (to, wh) = pair[1];
+        let span = to - from;
+        if span <= 0 {
+            continue;
+        }
+        let mut mtu = from - from.rem_euclid(MTU_SECS);
+        while mtu < to {
+            let overlap = (to.min(mtu + MTU_SECS) - from.max(mtu)).max(0);
+            if overlap > 0 {
+                *kwh.entry(mtu).or_insert(0.0) += wh / 1000.0 * overlap as f64 / span as f64;
+            }
+            mtu += MTU_SECS;
         }
     }
 
-    points.sort_by_key(|point| point.mtu.start);
-    Ok(points)
+    // The first key opens no interval, so its value has no span to sit in. The API sends zero
+    // there (it is sunrise), but a nonzero one is placed in the MTU containing it rather than
+    // dropped silently.
+    if let Some((at, wh)) = stamps.first().copied() {
+        if wh != 0.0 {
+            let mtu = at - at.rem_euclid(MTU_SECS);
+            *kwh.entry(mtu).or_insert(0.0) += wh / 1000.0;
+        }
+    }
+
+    Ok(kwh
+        .into_iter()
+        .map(|(start, dc_kwh)| PvPoint {
+            mtu: Mtu {
+                start,
+                hours: Hours::new(0.25),
+            },
+            dc_kwh: DcKwh::new(dc_kwh),
+        })
+        .collect())
 }
 
-fn hour_start(stamp: &str, zone: &TimeZone) -> Result<i64, ForecastError> {
-    let bad = || ForecastError::Parse(format!("bad hour stamp {stamp:?}"));
+/// The instant of one published key, seconds included.
+///
+/// The regular keys are whole local hours; the first and last of a day are the sunrise and
+/// sunset instants and carry odd minutes (`"2026-12-09 15:54:01"`). Those are the interval
+/// boundaries, so the seconds are part of the datum.
+fn instant(stamp: &str, zone: &TimeZone) -> Result<i64, ForecastError> {
+    let bad = || ForecastError::Parse(format!("bad stamp {stamp:?}"));
     let text = stamp.trim();
     let (date, time) = text.split_once(' ').ok_or_else(bad)?;
 
@@ -194,15 +241,18 @@ fn hour_start(stamp: &str, zone: &TimeZone) -> Result<i64, ForecastError> {
     let year: i16 = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
     let month: i8 = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
     let day: i8 = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
-    let hour: i8 = time
-        .split(':')
+
+    let mut clock = time.split(':');
+    let hour: i8 = clock.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+    let minute: i8 = clock
         .next()
-        .ok_or_else(bad)?
-        .parse()
-        .map_err(|_| bad())?;
+        .map_or(Ok(0), |m| m.parse().map_err(|_| bad()))?;
+    let second: i8 = clock
+        .next()
+        .map_or(Ok(0), |s| s.parse().map_err(|_| bad()))?;
 
     let date = Date::new(year, month, day).map_err(|_| bad())?;
-    date.at(hour, 0, 0, 0)
+    date.at(hour, minute, second, 0)
         .to_zoned(zone.clone())
         .map(|zoned| zoned.timestamp().as_second())
         .map_err(|_| bad())
@@ -217,39 +267,184 @@ mod tests {
     /// 2026-11-06T08:00 Prague (CET, UTC+1).
     const HOUR_8: i64 = 1_793_948_400;
 
+    fn at(points: &[PvPoint], start: i64) -> Option<f64> {
+        points
+            .iter()
+            .find(|point| point.mtu.start == start)
+            .map(|point| point.dc_kwh.get())
+    }
+
     #[test]
-    fn spreads_each_published_hour_over_four_mtus() {
+    fn each_value_belongs_to_the_interval_ending_at_its_key() {
+        // 07:00:25 is sunrise (0 Wh), 08:00 carries 400 Wh for 07:00:25..08:00, and 09:00
+        // carries 1200 Wh for 08:00..09:00.
         let points = parse_estimate(ESTIMATE_BODY).expect("the captured body parses");
 
-        assert_eq!(
-            points.len(),
-            12,
-            "three published hours, four quarters each"
+        let total = points.iter().map(|point| point.dc_kwh.get()).sum::<f64>();
+        assert!(
+            (total - 1.6).abs() < 1e-12,
+            "the points sum to the published energy, got {total}"
         );
-        assert_eq!(
-            points[0].mtu.start,
-            HOUR_8 - 3600,
-            "the 07:00 hour comes first"
+
+        for quarter in 0..4 {
+            let start = HOUR_8 + quarter * 900;
+            let kwh = at(&points, start).expect("the 08:00..09:00 interval");
+            assert!(
+                (kwh - 0.3).abs() < 1e-12,
+                "1200 Wh over four quarters is 0.3 kWh each, got {kwh}"
+            );
+            assert_eq!(
+                points
+                    .iter()
+                    .find(|point| point.mtu.start == start)
+                    .expect("the point exists")
+                    .mtu
+                    .hours
+                    .get(),
+                0.25
+            );
+        }
+
+        let before = (0..4)
+            .map(|quarter| {
+                at(&points, HOUR_8 - 3600 + quarter * 900).expect("the 07:00..08:00 interval")
+            })
+            .sum::<f64>();
+        assert!(
+            (before - 0.4).abs() < 1e-12,
+            "the 400 Wh belongs to the hour before its key, got {before}"
+        );
+        let sunrise = at(&points, HOUR_8 - 3600).expect("the sunrise quarter");
+        assert!(
+            (sunrise - 0.4 * 875.0 / 3575.0).abs() < 1e-12,
+            "the sunrise sliver is pro rata over 875 s of 3575 s, got {sunrise}"
+        );
+
+        assert!(
+            at(&points, HOUR_8 + 3600).is_none(),
+            "the last key opens no interval, so nothing is placed in 09:00..10:00"
         );
         assert!(
             points
                 .windows(2)
-                .all(|w| w[1].mtu.start - w[0].mtu.start == 900)
+                .all(|pair| pair[1].mtu.start - pair[0].mtu.start == 900),
+            "the points are one contiguous quarter-hour grid"
+        );
+    }
+
+    #[test]
+    fn a_partial_interval_and_the_hour_before_it_both_survive() {
+        // The 2026-12-09 shape: the last whole-hour key and the sunset key fall in the same
+        // wall-clock hour. Flooring both let the sunset sliver overwrite the full hour.
+        const T15: i64 = 1_796_824_800; // 2026-12-09T15:00 Prague (CET, UTC+1)
+        let body = r#"{"result":{"watt_hours_period":{"2026-12-09 13:00:00":1387,"2026-12-09 14:00:00":1144,"2026-12-09 15:00:00":713,"2026-12-09 15:54:01":204}}}"#;
+
+        let points = parse_estimate(body).expect("the captured body parses");
+
+        for quarter in 0..4 {
+            let kwh = at(&points, T15 - 3600 + quarter * 900).expect("14:00..15:00");
+            assert!(
+                (kwh - 0.17825).abs() < 1e-9,
+                "713 Wh over four quarters is 0.17825 kWh each, got {kwh}"
+            );
+        }
+
+        // 204 Wh cover 15:00..15:54:01 = 3241 s: three whole quarters and 541 s of a fourth.
+        let full = 0.204 * 900.0 / 3241.0;
+        let tail = 0.204 * 541.0 / 3241.0;
+        for quarter in 0..3 {
+            let kwh = at(&points, T15 + quarter * 900).expect("a whole sunset quarter");
+            assert!((kwh - full).abs() < 1e-9, "got {kwh}");
+        }
+        let kwh = at(&points, T15 + 2700).expect("the partial sunset quarter");
+        assert!(
+            (kwh - tail).abs() < 1e-9,
+            "the last quarter holds only the 541 s the sun was up, got {kwh}"
         );
 
-        let eight = points
+        let total = points.iter().map(|point| point.dc_kwh.get()).sum::<f64>();
+        assert!(
+            (total - 3.448).abs() < 1e-9,
+            "no interval is dropped or counted twice, got {total}"
+        );
+    }
+
+    #[test]
+    fn a_stamp_keeps_its_minutes_and_seconds() {
+        let zone = TimeZone::get("Europe/Prague").expect("a zone");
+
+        assert_eq!(
+            instant("2026-11-06 07:00:25", &zone).expect("a sunrise stamp"),
+            HOUR_8 - 3600 + 25,
+            "a sunrise or sunset stamp is an instant, not an hour label"
+        );
+        assert_eq!(
+            instant("2026-11-06 08:00", &zone).expect("minutes and seconds are optional"),
+            HOUR_8
+        );
+        assert!(instant("soon", &zone).is_err());
+    }
+
+    #[test]
+    fn a_forecast_of_zero_still_covers_its_intervals() {
+        // Zero is a value, not an absence: the horizon must not read a dark day as "nothing
+        // fetched yet" and go back to the network on every tick.
+        let body =
+            r#"{"result":{"watt_hours_period":{"2026-12-09 08:00:00":0,"2026-12-09 09:00:00":0}}}"#;
+
+        let points = parse_estimate(body).expect("zero is a value");
+
+        assert_eq!(points.len(), 4, "08:00..09:00 is four MTUs");
+        assert!(
+            points.iter().all(|point| point.dc_kwh.is_zero()),
+            "every quarter is zero"
+        );
+    }
+
+    /// The body the API served for this site on 2026-12-09. Kept because the shape is the
+    /// evidence: the day's largest period is keyed 12:00, and solar noon here is 11:48, so the
+    /// maximum belongs to the hour *ending* at its key.
+    #[test]
+    fn the_live_body_peaks_in_the_hour_ending_at_its_key() {
+        let zone = TimeZone::get("Europe/Prague").expect("a zone");
+        let points = parse_estimate(include_str!(
+            "../../tests/fixtures/forecast_estimate_2026-12-09.json"
+        ))
+        .expect("the captured body parses");
+
+        let midnight = instant("2026-12-09 00:00:00", &zone).expect("midnight");
+        let today = points
             .iter()
-            .filter(|p| p.mtu.start >= HOUR_8 && p.mtu.start < HOUR_8 + 3600)
+            .filter(|point| point.mtu.start < midnight + 86_400)
+            .copied()
             .collect::<Vec<_>>();
-        assert_eq!(eight.len(), 4);
-        for point in eight {
-            assert!(
-                (point.dc_kwh.get() - 0.1).abs() < 1e-12,
-                "400 Wh over four quarters is 0.1 kWh each, got {}",
-                point.dc_kwh
-            );
-            assert_eq!(point.mtu.hours.get(), 0.25);
-        }
+
+        let total = today.iter().map(|point| point.dc_kwh.get()).sum::<f64>();
+        assert!(
+            (total - 7.78).abs() < 1e-9,
+            "the day's published 7780 Wh survives the split, got {total}"
+        );
+
+        let peak = today
+            .iter()
+            .max_by(|a, b| a.dc_kwh.get().total_cmp(&b.dc_kwh.get()))
+            .expect("a non-empty day");
+        assert_eq!(
+            peak.mtu.start,
+            instant("2026-12-09 12:00:00", &zone).expect("noon") - 900,
+            "1437 Wh is the period 11:45..12:00, not 12:00..12:15"
+        );
+
+        // The sunset period 15:00..15:54:01 covers three whole quarters and 541 s of a fourth.
+        let tail = at(
+            &today,
+            instant("2026-12-09 15:45:00", &zone).expect("evening"),
+        )
+        .expect("the partial sunset quarter");
+        assert!(
+            (tail - 0.204 * 541.0 / 3241.0).abs() < 1e-9,
+            "the last quarter holds only the daylight it had, got {tail}"
+        );
     }
 
     #[test]
