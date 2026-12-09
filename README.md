@@ -13,7 +13,7 @@ JSON document.
 | endpoint | who reads it |
 |---|---|
 | `ws://…/ws?token=…` | Home Assistant (`hello`, `state`, `plan`, `cmd`, `write`, `ping`) |
-| `GET /metrics` | Prometheus text exposition — odometer counters, power/SOC gauges, the prices the plan is priced with, the PV belief, the plan's command, link quality |
+| `GET /metrics` | Prometheus text exposition — odometer counters, power/SOC gauges, the inverter's on/off switch, the prices the plan is priced with, the PV belief, the plan's command and costed AC, link quality |
 | `GET /plan.json` | the horizon as flat JSON (Grafana's Infinity datasource); `from`/`to`/`history` params |
 | `GET /state`, `/meta`, `/directives` | debugging |
 

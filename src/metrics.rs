@@ -32,7 +32,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::decode::Value;
-use crate::planner::{CAPACITY_KWH, Plan, PlanStep};
+use crate::planner::{Action, CAPACITY_KWH, Plan, PlanStep};
 use crate::protocol::StatePayload;
 
 /// Registers that are cumulative energy and become `# TYPE counter`.
@@ -70,11 +70,16 @@ const COUNTERS: [(&str, &str, &str); 6] = [
 ];
 
 /// Registers that are instantaneous readings and become `# TYPE gauge`.
-const GAUGES: [(&str, &str, &str); 7] = [
+const GAUGES: [(&str, &str, &str); 8] = [
     (
         "battery_soc",
         "solar_battery_soc_percent",
         "State of charge (register 588)",
+    ),
+    (
+        "inverter_onoff",
+        "solar_inverter_on",
+        "Inverter output switch as read back (register 80): 1 on/awake, 0 off/asleep",
     ),
     (
         "grid_internal_power_total",
@@ -84,7 +89,7 @@ const GAUGES: [(&str, &str, &str); 7] = [
     (
         "battery_power",
         "solar_battery_power_w",
-        "Pack power, positive charging (register 590)",
+        "Pack power, positive discharging / negative charging (register 590)",
     ),
     (
         "load_power_total",
@@ -164,7 +169,7 @@ pub fn render(state: &StatePayload, now: i64) -> String {
             plan.expected_net_czk.get(),
         );
 
-        if let Some(step) = current_step(plan, now) {
+        if let Some((index, step)) = current_step(plan, now) {
             // A step function, not a series per MTU: the value changes at the boundary and
             // Prometheus stores the step.
             family(
@@ -190,10 +195,28 @@ pub fn render(state: &StatePayload, now: i64) -> String {
             );
             family(
                 &mut out,
+                "solar_plan_sleep",
+                "gauge",
+                "1 while the MTU in force is planned as a sleep (action off), 0 otherwise",
+                if matches!(step.action, Action::Off) {
+                    1.0
+                } else {
+                    0.0
+                },
+            );
+            family(
+                &mut out,
                 "solar_plan_power_kw",
                 "gauge",
                 "AC power the plan commands for the MTU in force, export positive",
                 step.action.signed_kw(),
+            );
+            family(
+                &mut out,
+                "solar_plan_expected_ac_kw",
+                "gauge",
+                "AC power the DP costed for the MTU in force, export positive (ac_kwh over the hours it priced)",
+                expected_ac_kw(plan, index, step),
             );
             family(
                 &mut out,
@@ -295,12 +318,28 @@ pub fn render(state: &StatePayload, now: i64) -> String {
     out
 }
 
-/// The MTU in force at `now`, if the plan still covers it.
-fn current_step(plan: &Plan, now: i64) -> Option<&PlanStep> {
-    plan.steps.iter().find(|step| {
+/// The MTU in force at `now`, with its index in the plan, if the plan still covers it.
+fn current_step(plan: &Plan, now: i64) -> Option<(usize, &PlanStep)> {
+    plan.steps.iter().enumerate().find(|(_, step)| {
         let width = (step.mtu.hours.get() * 3600.0) as i64;
         now >= step.mtu.start && now < step.mtu.start + width
     })
+}
+
+/// The average AC power the DP costed for one step, over the hours it actually priced.
+///
+/// The first MTU of a live plan is partly spent: `solve` prices only the time left in it, so
+/// `ac_kwh` covers less than `step.mtu.hours` and dividing by the slot width would understate
+/// the expectation. The partial width is recomputed from the plan's own start with the same
+/// clamp `step_hours` applies, so this is the number the step was priced on.
+fn expected_ac_kw(plan: &Plan, index: usize, step: &PlanStep) -> f64 {
+    let hours = if index == 0 {
+        let end = step.mtu.start + (step.mtu.hours.get() * 3600.0).round() as i64;
+        ((end - plan.computed_at) as f64 / 3600.0).clamp(1.0 / 3600.0, step.mtu.hours.get())
+    } else {
+        step.mtu.hours.get()
+    };
+    step.ac_kwh.get() / hours
 }
 
 /// Unix seconds of the first Prague midnight after `now`.
@@ -489,6 +528,7 @@ mod tests {
                 ("battery_discharge_total", 471.3),
                 ("load_energy_total", 631.4),
                 ("battery_soc", 100.0),
+                ("inverter_onoff", 1.0),
                 ("grid_internal_power_total", -8650.0),
                 ("battery_power", 6.0),
                 ("load_power_total", 0.0),
@@ -535,6 +575,28 @@ mod tests {
             Some("solar_grid_power_w -8650")
         );
         assert!(text.contains("# TYPE solar_grid_power_w gauge"));
+    }
+
+    #[test]
+    fn the_inverter_switch_is_a_state_gauge() {
+        let text = render(&state(), NOON);
+        assert_eq!(
+            line(&text, "solar_inverter_on"),
+            Some("solar_inverter_on 1")
+        );
+        assert!(text.contains("# TYPE solar_inverter_on gauge"));
+
+        // 0 is the sleep, and it is a value, not a missing reading: an absent series here
+        // would hide the whole point of the gauge.
+        let mut asleep = state();
+        asleep
+            .values
+            .insert("inverter_onoff".into(), Value::Number(0.0));
+        let text = render(&asleep, NOON);
+        assert_eq!(
+            line(&text, "solar_inverter_on"),
+            Some("solar_inverter_on 0")
+        );
     }
 
     #[test]
@@ -600,6 +662,52 @@ mod tests {
             line(&text, "solar_plan_power_kw"),
             Some("solar_plan_power_kw -9.6")
         );
+    }
+
+    #[test]
+    fn the_plan_says_when_the_mtu_in_force_is_a_sleep() {
+        let mut plan = plan();
+        let mut first = plan.steps[0].clone();
+        first.action = Action::Off;
+        first.ac_kwh = AcKwh::ZERO;
+        plan.steps[0] = first;
+        let mut state = state();
+        state.plan = Some(plan);
+
+        let text = render(&state, NOON);
+        assert_eq!(line(&text, "solar_plan_sleep"), Some("solar_plan_sleep 1"));
+        // A sleep crosses no meter, so the expectation is a zero rather than an absence.
+        assert_eq!(
+            line(&text, "solar_plan_expected_ac_kw"),
+            Some("solar_plan_expected_ac_kw 0")
+        );
+        // The command and the sleep flag are different statements: both are 0 for a sell
+        // that is merely idle, only the flag says the plant should be dark.
+        assert_eq!(
+            line(&text, "solar_plan_power_kw"),
+            Some("solar_plan_power_kw 0")
+        );
+    }
+
+    #[test]
+    fn the_expected_ac_covers_only_the_hours_the_solve_priced() {
+        // The first MTU of a live plan is partly spent, so `ac_kwh` covers the remainder:
+        // 1.4 kWh over ten minutes is 8.4 kW, while the slot's full width would read 5.6.
+        let mut plan = plan();
+        plan.computed_at = NOON + 300;
+        plan.steps[0].ac_kwh = AcKwh::new(1.4);
+        let mut state = state();
+        state.plan = Some(plan);
+
+        let text = render(&state, NOON + 300);
+        let value: f64 = line(&text, "solar_plan_expected_ac_kw")
+            .expect("the gauge is in force")
+            .split(' ')
+            .nth(1)
+            .expect("a sample has a value")
+            .parse()
+            .expect("a sample value parses as a float");
+        assert!((value - 8.4).abs() < 1e-9, "got {value}");
     }
 
     #[test]
@@ -673,6 +781,7 @@ mod tests {
         let text = render(&state, NOON);
         assert!(line(&text, "solar_grid_power_w").is_none());
         assert!(line(&text, "solar_pv_power_w").is_none());
+        assert!(line(&text, "solar_inverter_on").is_none());
         assert_eq!(
             line(&text, "solar_battery_soc_percent"),
             Some("solar_battery_soc_percent 55")
