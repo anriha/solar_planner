@@ -299,23 +299,6 @@ pub struct Directives {
     /// Deducted from the spot price, CZK/kWh. **Its own fee**, not the buy-side one: what
     /// the trader keeps on an export, separate from what it charges on an import.
     pub sell_fee_czk: Price,
-    /// Price the plan for EDC sharing: an exported kWh the house absorbs earns the shared
-    /// value instead of the market price. Default **off**, because sharing is a short
-    /// contractual window and the winter plan is a pure sell model.
-    #[serde(default)]
-    pub sharing_enabled: bool,
-    /// What a shared kWh is worth to the owner, CZK/kWh: the household's avoided **energy
-    /// component**. The distribution and system charges are still paid on a shared kWh, so
-    /// this is not the household's all-in price and not the agreed transfer price (which
-    /// cancels between two meters of the same owner). 3.59 is the owner's current figure,
-    /// around 4 CZK/kWh; the knob exists because it is tariff-dependent.
-    #[serde(default = "default_share_value")]
-    pub share_value_czk: Price,
-    /// EDC allocation key, percent: the share of the plant's delivery that can be allocated
-    /// to the house. 100 for a one-to-one group; a smaller key means the rest is sold to the
-    /// market even when the house would take it.
-    #[serde(default = "default_share_key")]
-    pub share_key_pct: Percent,
     /// Measured ÷ forecast, applied to every forecast kWh.
     pub forecast_calibration: f64,
     /// Energy-grid resolution the DP walks, kWh.
@@ -386,14 +369,6 @@ fn default_battery_charge_kw() -> f64 {
     BATTERY_MAX_KW
 }
 
-fn default_share_value() -> Price {
-    Price::try_from(3.59).expect("static bound")
-}
-
-fn default_share_key() -> Percent {
-    Percent::try_from(100.0).expect("static bound")
-}
-
 fn default_standby_min_off_min() -> f64 {
     30.0
 }
@@ -401,7 +376,6 @@ fn default_standby_min_off_min() -> f64 {
 fn default_standby_wake_lead_s() -> f64 {
     600.0
 }
-
 
 impl Default for Directives {
     fn default() -> Self {
@@ -421,9 +395,6 @@ impl Default for Directives {
             buy_distribution_czk: default_buy_distribution(),
             buy_seller_fee_czk: default_buy_seller_fee(),
             sell_fee_czk: price(0.5),
-            sharing_enabled: false,
-            share_value_czk: default_share_value(),
-            share_key_pct: default_share_key(),
             forecast_calibration: 1.0,
             energy_step_kwh: 0.32,
             action_step_kw: 1.2,
@@ -600,26 +571,6 @@ impl Directives {
                 }
                 set(&mut self.sell_fee_czk, new)
             }
-            "sharing_enabled" => {
-                let new = value
-                    .as_bool()
-                    .ok_or_else(|| invalid(name, "expected true/false"))?;
-                set(&mut self.sharing_enabled, new)
-            }
-            "share_value_czk" => {
-                let new = price(&value, name)?;
-                if new.get() < 0.0 {
-                    return Err(invalid(name, "expected a non-negative value"));
-                }
-                set(&mut self.share_value_czk, new)
-            }
-            "share_key_pct" => {
-                let new = percent(&value, name)?;
-                if new.get() <= 0.0 {
-                    return Err(invalid(name, "the allocation key must be above zero"));
-                }
-                set(&mut self.share_key_pct, new)
-            }
             "forecast_calibration" => set(
                 &mut self.forecast_calibration,
                 number_in(&value, name, 0.1..=3.0)?,
@@ -750,10 +701,12 @@ pub fn load(path: &Path) -> anyhow::Result<Option<Directives>> {
             // with the spot-buy model (buy is spot + the two charges now). The curtailment
             // shadow price became dynamic (best later sell price, floored at the terminal)
             // and the reserve window became forecast-derived, so `curtailment_price_czk_per_kwh`,
-            // `reserve_start_hour` and `reserve_end_hour` were retired 2026-11-16. A file
-            // written by an older binary still carries them, and `deny_unknown_fields` would
-            // turn that into a startup failure; drop the retired keys instead. Every other
-            // unknown field is still an error.
+            // `reserve_start_hour` and `reserve_end_hour` were retired 2026-11-16. The EDC
+            // sharing pricing was removed after its winter test, retiring `sharing_enabled`,
+            // `share_value_czk`, `share_key_pct` and the short-lived `heating_enabled`. A
+            // file written by an older binary still carries them, and `deny_unknown_fields`
+            // would turn that into a startup failure; drop the retired keys instead. Every
+            // other unknown field is still an error.
             if let Some(object) = value.as_object_mut() {
                 for retired in [
                     "force_mode",
@@ -761,6 +714,10 @@ pub fn load(path: &Path) -> anyhow::Result<Option<Directives>> {
                     "curtailment_price_czk_per_kwh",
                     "reserve_start_hour",
                     "reserve_end_hour",
+                    "sharing_enabled",
+                    "share_value_czk",
+                    "share_key_pct",
+                    "heating_enabled",
                 ] {
                     object.remove(retired);
                 }
@@ -1084,27 +1041,6 @@ pub fn directive_schema() -> serde_json::Value {
             unit: Some("CZK/kWh"),
             step: Some(0.001),
             label: None,
-        },
-        DirectiveSpec::Bool {
-            name: "sharing_enabled",
-        },
-        DirectiveSpec::Number {
-            name: "share_value_czk",
-            min: 0.0,
-            max: 5.0,
-            nullable: false,
-            unit: Some("CZK/kWh"),
-            step: Some(0.01),
-            label: Some("Shared kWh value"),
-        },
-        DirectiveSpec::Number {
-            name: "share_key_pct",
-            min: 0.1,
-            max: 100.0,
-            nullable: false,
-            unit: Some("%"),
-            step: Some(1.0),
-            label: Some("Allocation key"),
         },
         DirectiveSpec::Number {
             name: "forecast_calibration",

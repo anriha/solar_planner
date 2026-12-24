@@ -2,7 +2,7 @@
 
 No Home Assistant, no config entry, no network: the merge and the wording are imported
 straight from the component directory, which is why `plan_view` keeps its HA imports at
-zero. Run with `just test-ha` (stdlib unittest; no extra dependency).
+zero. Run with `just test` (stdlib unittest; no extra dependency).
 """
 
 from __future__ import annotations

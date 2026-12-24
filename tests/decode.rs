@@ -15,10 +15,6 @@ fn def(encoding: Encoding, scale: f64, offset: f64) -> SensorDef {
     }
 }
 
-fn num(v: f64) -> Value {
-    Value::Number(v)
-}
-
 fn approx(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
 }

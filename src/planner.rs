@@ -46,7 +46,6 @@ pub mod actuator;
 pub mod forecast;
 pub mod governor;
 pub mod horizon;
-pub mod house;
 pub mod price;
 pub mod reserve;
 
@@ -86,16 +85,7 @@ pub struct Slot {
     /// 8-hour import counter agrees: 0.600 kWh). The inverter's DC-side draw is separate and
     /// comes out of the pack ([`Params::pack_idle_kw`]); the on-site computer is on another
     /// supply and stays up through a sleep, so it is not here.
-    ///
-    /// **Not the house**: it sits behind its own meter, so its consumption never enters the
-    /// transition; it enters only through the sharing revenue.
     pub load_kw: AcKw,
-    /// Expected import of the flat behind its own meter during this MTU, kW AC, from the
-    /// fitted house table ([`house::HouseProfile`]). Filled for every MTU; the revenue only
-    /// reads it while [`Params::share`] is set. It never enters the transition: EDC
-    /// allocates `min(export, house import)` per MTU automatically, so the house only
-    /// changes what an exported kWh is worth ([`export_revenue`]).
-    pub home_kw: AcKw,
 }
 
 // Settled 2026-11-04 (plan Phase 3a, scaffold notes a): the sum type. The inverter has
@@ -400,30 +390,12 @@ impl<I: Quantity, O: Quantity> EfficiencyCurve<I, O> {
     }
 }
 
-/// The EDC sharing regime the plan prices against.
-///
-/// Sharing is a settlement rule, not an actuator: EDC allocates `min(key · D, I)` per MTU,
-/// where `D` is what the plant delivers and `I` is the house's import, so the planner cannot
-/// choose the market over the house. What it decides is what to do with energy it already
-/// has; what this changes is what an exported kWh is worth.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Share {
-    /// What a shared kWh is worth to the owner: the household's avoided energy component
-    /// (the distribution and system charges are still paid on it, in full). **Not** the
-    /// agreed transfer price — both meters belong to the same owner, so the transfer cancels
-    /// and only the avoided cost remains.
-    pub value: CzkPerKwh,
-    /// Allocation key as a fraction, `(0, 1]`. `1.0` for a one-to-one group; a smaller key
-    /// means only that share of the plant's delivery can be allocated to the house.
-    pub key: f64,
-}
-
 /// What one solve needs to know about the plant: physics, bounds, grid resolution.
 ///
 /// Assembled by the actor from boot config (device facts: pack energy, interface
 /// rating, efficiency knots) and `Directives` (policy: SOC bounds, efficiency
-/// measurements, the sharing value). Per-MTU prices are **not** here: they arrive in
-/// [`Slot`]. The sharing value is, because it is policy and constant across the horizon.
+/// measurements, pack limits). Per-MTU prices are **not** here: they arrive in
+/// [`Slot`].
 ///
 /// The efficiency model is the **four measured paths and nothing else**: PV→pack,
 /// PV→grid, pack→grid, grid→pack. Each is a power-dependent curve with its own measured
@@ -502,11 +474,6 @@ pub struct Params {
     /// and is free to reach it however it likes before then, which is what lets the sale land
     /// in the best-priced MTU of the interval. 0 disables the reserve.
     pub reserve_headroom_kwh: DcKwh,
-    /// The EDC sharing regime, or `None` while sharing is off (the winter default).
-    ///
-    /// When set, an exported kWh is priced by [`export_revenue`] and the terminal row is
-    /// bounded by [`terminal_price`]. When `None` nothing about the plan changes.
-    pub share: Option<Share>,
     pub terminal: TerminalValue,
 }
 
@@ -543,11 +510,7 @@ pub struct Reserve {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reason {
-    /// The price the export actually earned beat what a stored kWh is worth later.
-    ///
-    /// Under sharing this is the blended price, not the market price: an exported kWh the
-    /// house absorbs earns the shared value, and the plan must not claim a sale at a price
-    /// the settlement would not pay.
+    /// The market export price beat what a stored kWh is worth later.
     PriceAboveStoredValue {
         export_price: CzkPerKwh,
         marginal: CzkPerKwh,
@@ -638,10 +601,6 @@ pub struct PlanStep {
     pub price_buy: CzkPerKwh,
     /// Forecast PV on the DC side during this MTU, before any conversion curve.
     pub pv_kw: DcKw,
-    /// Expected house import the sharing revenue was priced against, kW AC. Zero with
-    /// sharing off; otherwise the cap on how much of this MTU's export earns the shared
-    /// value instead of the market price.
-    pub home_kw: AcKw,
     pub action: Action,
     /// Energy that left the pack this MTU (kWh), derived as `E − E'` whenever the pack
     /// discharged and 0 otherwise.
@@ -650,9 +609,6 @@ pub struct PlanStep {
     /// negative imported. Deliberately not `action.kw × hours` — on an import the target
     /// is an offer, and only the part the charger and the load actually took is billed.
     pub ac_kwh: AcKwh,
-    /// AC energy allocated to the house this MTU (kWh): `min(key · export, house import)`,
-    /// the part that earns the shared value. Zero with sharing off.
-    pub shared_kwh: AcKwh,
     /// Battery energy at the end of this MTU (kWh).
     pub energy_after_kwh: DcKwh,
     /// Revenue minus cost for this MTU (CZK).
@@ -781,44 +737,6 @@ fn salvage_energy(level: DcKwh, params: &Params) -> AcKwh {
     AcKwh::new(level.get() * params.battery_to_grid.at(params.battery_discharge_max_kw))
 }
 
-/// What EDC allocates to the house in one MTU: `min(key · ac_out, house import)`.
-///
-/// `hours` is the part of the MTU the flow covers, so the house's energy is scaled with the
-/// same window the flow describes; the settlement itself is per bucket.
-fn allocated_kwh(slot: &Slot, ac_out: AcKwh, hours: Hours, params: &Params) -> AcKwh {
-    let Some(share) = params.share else {
-        return AcKwh::ZERO;
-    };
-    AcKwh::new(ac_out.get() * share.key).min(slot.home_kw * hours)
-}
-
-/// Revenue from exporting `ac_out` in one MTU, before the buy side and curtailment.
-///
-/// Sharing off: the market price on every kWh. Sharing on: the allocated kWh earn the
-/// avoided energy component ([`Share::value`]) and only the excess earns `price_sell`. The
-/// plant cannot route the excess away from the house — EDC allocates automatically — which
-/// is why this is a price transform and not an action.
-fn export_revenue(slot: &Slot, ac_out: AcKwh, hours: Hours, params: &Params) -> Czk {
-    let Some(share) = params.share else {
-        return slot.price_sell * ac_out;
-    };
-    let shared = allocated_kwh(slot, ac_out, hours, params);
-    share.value * shared + slot.price_sell * (ac_out - shared)
-}
-
-/// What a stored kWh is worth at the end of the horizon.
-///
-/// Under sharing, the conservative, forecast-free bound is the lower of the market's best
-/// and the shared value: any stored kWh can be absorbed by the house, so its worst
-/// realisation is the avoided energy component. It propagates backward and is what makes
-/// holding for a market peak and buying to sell at one unattractive while sharing is active.
-fn terminal_price(params: &Params) -> CzkPerKwh {
-    match params.share {
-        Some(share) => params.terminal.czk_per_kwh.min(share.value),
-        None => params.terminal.czk_per_kwh,
-    }
-}
-
 /// Revenue minus cost of one MTU: money is a function of the metered AC only, less the
 /// shadow price of any PV the plant curtailed. The curtailment term is what makes the DP
 /// open headroom ahead of a peak instead of letting the above-cap surplus waste.
@@ -830,16 +748,8 @@ fn terminal_price(params: &Params) -> CzkPerKwh {
 /// price in the objective — not a static knob. A kWh the plant refuses is a kWh it cannot
 /// store and sell at that best upcoming price. The per-energy marginal value is deliberately
 /// *not* used: it reads zero at the ceiling, exactly where the shadow price must still bite.
-/// A curtailed kWh is a surplus kWh, so its marginal sale sits beyond the house's appetite
-/// and stays market-priced even while sharing is on.
-fn money(
-    slot: &Slot,
-    flow: &Flow,
-    curtailment_price: CzkPerKwh,
-    hours: Hours,
-    params: &Params,
-) -> Czk {
-    export_revenue(slot, flow.ac_out_kwh, hours, params)
+fn money(slot: &Slot, flow: &Flow, curtailment_price: CzkPerKwh) -> Czk {
+    slot.price_sell * flow.ac_out_kwh
         - slot.price_buy * flow.ac_in_kwh
         - curtailment_price * flow.curtailed_kwh
 }
@@ -900,14 +810,6 @@ fn validate_params(params: &Params) -> Result<(), PlanError> {
     if params.soc_floor >= params.soc_ceiling {
         return Err(invalid("soc_floor must be below soc_ceiling"));
     }
-    if let Some(share) = params.share {
-        if !(share.key > 0.0 && share.key <= 1.0) {
-            return Err(invalid("the sharing key must lie in (0, 1]"));
-        }
-        if !share.value.get().is_finite() || share.value.get() < 0.0 {
-            return Err(invalid("the shared kWh value must be finite and non-negative"));
-        }
-    }
     Ok(())
 }
 
@@ -929,7 +831,7 @@ fn validate_params(params: &Params) -> Result<(), PlanError> {
 ///   reaches the meter through `battery_to_grid`;
 /// * `next_energy(E, slot, action, params)` — the physics of one MTU: the next state and the
 ///   metered AC. The first MTU is planned for the part that is still ahead of `now`;
-/// * `money(slot, flow, curtailment_price, hours, params)` — revenue minus cost of one MTU, priced
+/// * `money(slot, flow, curtailment_price)` — revenue minus cost of one MTU, priced
 ///   on the metered AC only, less the shadow price of curtailed PV. The shadow price is
 ///   [`best_later_price`] per MTU (best net sell price ahead, floored at the terminal), not a
 ///   knob, so it tracks the published price curve like every other price in the objective;
@@ -1003,7 +905,7 @@ pub fn build_value_table(problem: &Problem) -> Result<ValueTable, PlanError> {
     let mut rows: Vec<Vec<Czk>> = vec![Vec::new(); horizon + 1];
     rows[horizon] = levels
         .iter()
-        .map(|&level| terminal_price(params) * salvage_energy(level, params))
+        .map(|&level| params.terminal.czk_per_kwh * salvage_energy(level, params))
         .collect();
 
     for index in (0..horizon).rev() {
@@ -1030,7 +932,7 @@ pub fn build_value_table(problem: &Problem) -> Result<ValueTable, PlanError> {
                 }
 
                 let after = flow.energy_after_kwh.clamp(lowest, highest);
-                let value = money(slot, &flow, curtailment_price, hours, params)
+                let value = money(slot, &flow, curtailment_price)
                     + value_at(&rows[index + 1], &levels, after);
 
                 best = Some(match best {
@@ -1103,7 +1005,7 @@ fn step_hours(problem: &Problem, index: usize) -> Hours {
 /// * `energy_after_kwh` — the next state, clamped to the energy grid;
 /// * `net_czk` — `money` for this MTU alone;
 /// * `marginal_czk_per_kwh` — `table.marginal(index, energy)` taken **before** the step;
-/// * `reason` — `explain(slot, action, energy, marginal, &problem.slots[index + 1..], params)`.
+/// * `reason` — `explain(slot, action, energy, marginal, &problem.slots[index + 1..], params, reserve)`.
 ///
 /// The plan's `expected_net_czk` is the sum of the steps' `net_czk`; `computed_at` is now;
 /// `horizon_end` is the instant the last MTU ends, `start + hours · 3600`.
@@ -1140,7 +1042,7 @@ pub fn solve(problem: &Problem) -> Result<Plan, PlanError> {
             }
 
             let after = flow.energy_after_kwh.clamp(lowest, highest);
-            let value = money(slot, &flow, curtailment_price, hours, params) + table.at(index + 1, after);
+            let value = money(slot, &flow, curtailment_price) + table.at(index + 1, after);
 
             let better = match best {
                 Some((current, ..)) => value > current,
@@ -1159,28 +1061,17 @@ pub fn solve(problem: &Problem) -> Result<Plan, PlanError> {
             });
         };
 
-        let earned = money(slot, &flow, curtailment_price, hours, params);
+        let earned = money(slot, &flow, curtailment_price);
         let marginal = table.marginal(index, energy);
-        // What this MTU's delivered kWh actually earned, which under sharing is below the
-        // market price. The explanation compares the marginal against this, not against a
-        // market price the plant could not have got.
-        let export_price = if flow.ac_out_kwh > AcKwh::ZERO {
-            let revenue = export_revenue(slot, flow.ac_out_kwh, hours, params);
-            CzkPerKwh::new(revenue.get() / flow.ac_out_kwh.get())
-        } else {
-            slot.price_sell
-        };
 
         steps.push(PlanStep {
             mtu: slot.mtu,
             price_sell: slot.price_sell,
             price_buy: slot.price_buy,
             pv_kw: slot.pv_kw,
-            home_kw: slot.home_kw,
             action,
             battery_out_kwh: (energy - after).max(DcKwh::ZERO),
             ac_kwh: flow.ac_out_kwh - flow.ac_in_kwh,
-            shared_kwh: allocated_kwh(slot, flow.ac_out_kwh, hours, params),
             energy_after_kwh: after,
             net_czk: earned,
             marginal_czk_per_kwh: marginal,
@@ -1189,7 +1080,6 @@ pub fn solve(problem: &Problem) -> Result<Plan, PlanError> {
                 action,
                 energy,
                 marginal,
-                export_price,
                 &problem.slots[index + 1..],
                 params,
                 problem.reserve.as_ref(),
@@ -1215,7 +1105,7 @@ pub fn solve(problem: &Problem) -> Result<Plan, PlanError> {
 
 /// Why the solver picked this action, in terms a reader can check against the numbers.
 ///
-/// Eight arguments is the shape of the decision (the slot, the action, the two prices it
+/// Seven arguments is the shape of the decision (the slot, the action, the two prices it
 /// compared, the value of the next kWh, the horizon, the policy and the reserve); grouping
 /// them would duplicate [`PlanStep`], which does not exist yet at this point.
 #[allow(clippy::too_many_arguments)]
@@ -1224,7 +1114,6 @@ fn explain(
     action: Action,
     energy: DcKwh,
     marginal: CzkPerKwh,
-    export_price: CzkPerKwh,
     later: &[Slot],
     params: &Params,
     reserve: Option<&Reserve>,
@@ -1253,9 +1142,9 @@ fn explain(
             avoided_ac_kw: slot.load_kw,
         },
         Action::Export { kw } if kw > AcKw::ZERO => {
-            if export_price > marginal {
+            if slot.price_sell > marginal {
                 Reason::PriceAboveStoredValue {
-                    export_price,
+                    export_price: slot.price_sell,
                     marginal,
                 }
             } else {
@@ -1272,7 +1161,7 @@ fn explain(
                     pv_kw: slot.pv_kw,
                     headroom_kw: DcKwh::ZERO / slot.mtu.hours,
                 }
-            } else if marginal > export_price {
+            } else if marginal > slot.price_sell {
                 Reason::HoldForLater {
                     marginal,
                     best_later_price: best_later_price(later, params),
@@ -1288,7 +1177,7 @@ fn explain(
 fn best_later_price(later: &[Slot], params: &Params) -> CzkPerKwh {
     later
         .iter()
-        .fold(terminal_price(params), |best, slot| {
+        .fold(params.terminal.czk_per_kwh, |best, slot| {
             if slot.price_sell > best {
                 slot.price_sell
             } else {
@@ -1573,7 +1462,6 @@ mod tests {
             energy_step_kwh: DcKwh::new(0.32),
             action_step_kw: AcKw::new(1.2),
             reserve_headroom_kwh: DcKwh::ZERO,
-            share: None,
             terminal: TerminalValue {
                 czk_per_kwh: CzkPerKwh::new(7.974),
             },
@@ -1592,7 +1480,6 @@ mod tests {
                 price_buy: CzkPerKwh::new(5.0),
                 pv_kw: DcKw::new(pv_kw),
                 load_kw: AcKw::new(load_kw),
-                home_kw: AcKw::ZERO,
             })
             .collect()
     }
@@ -1608,7 +1495,6 @@ mod tests {
                 price_buy: CzkPerKwh::new(5.0),
                 pv_kw: DcKw::ZERO,
                 load_kw: AcKw::ZERO,
-                home_kw: AcKw::ZERO,
             })
             .collect()
     }
@@ -1766,7 +1652,6 @@ mod tests {
                 price_buy: CzkPerKwh::new(20.0),
                 pv_kw: DcKw::ZERO,
                 load_kw: AcKw::ZERO,
-                home_kw: AcKw::ZERO,
             })
             .collect()
     }
@@ -2181,7 +2066,6 @@ mod tests {
             price_buy: CzkPerKwh::new(5.0),
             pv_kw: DcKw::new(pv_kw),
             load_kw: AcKw::new(load_kw),
-            home_kw: AcKw::ZERO,
         };
 
         let mut lossy = params();
@@ -2476,7 +2360,6 @@ mod tests {
             price_buy: CzkPerKwh::new(5.0),
             pv_kw: DcKw::new(10.0),
             load_kw: AcKw::new(1.0),
-            home_kw: AcKw::ZERO,
         };
 
         // 25.0 kWh in a 25.6 kWh pack: 0.6 kWh of headroom, so almost all the PV spills.
@@ -2512,7 +2395,6 @@ mod tests {
             price_buy: CzkPerKwh::new(5.0),
             pv_kw: DcKw::new(16.0),
             load_kw: AcKw::new(0.117),
-            home_kw: AcKw::ZERO,
         }
     }
 
@@ -2565,10 +2447,8 @@ mod tests {
     fn curtailment_shadow_price_charges_the_refused_pv() {
         let slot = saturating_slot();
         let flow = next_energy(DcKwh::new(25.6), &slot, Action::Idle, &params());
-        let params = params();
-        let hours = Hours::new(0.25);
-        let free = money(&slot, &flow, CzkPerKwh::ZERO, hours, &params);
-        let charged = money(&slot, &flow, CzkPerKwh::new(8.0), hours, &params);
+        let free = money(&slot, &flow, CzkPerKwh::ZERO);
+        let charged = money(&slot, &flow, CzkPerKwh::new(8.0));
         let penalty = free - charged;
         assert!(
             (penalty.get() - 8.0 * flow.curtailed_kwh.get()).abs() < 1e-6,
@@ -2598,7 +2478,6 @@ mod tests {
             price_buy: CzkPerKwh::new(5.0),
             pv_kw: DcKw::new(0.0),
             load_kw: AcKw::new(0.117),
-            home_kw: AcKw::ZERO,
         };
         let net0 = |sell1: f64, expected_price: f64| {
             let plan = solve(&Problem {
@@ -2793,126 +2672,6 @@ mod tests {
         }
     }
 
-    fn sharing(value: f64, key: f64) -> Share {
-        Share {
-            value: CzkPerKwh::new(value),
-            key,
-        }
-    }
-
-    fn home_slot(start: i64, price_sell: f64, home_kw: f64) -> Slot {
-        Slot {
-            mtu: Mtu {
-                start,
-                hours: Hours::new(1.0),
-            },
-            price_sell: CzkPerKwh::new(price_sell),
-            // Above the sell price, so the only trade in these cases is a sale.
-            price_buy: CzkPerKwh::new(8.0),
-            pv_kw: DcKw::ZERO,
-            load_kw: AcKw::ZERO,
-            home_kw: AcKw::new(home_kw),
-        }
-    }
-
-    #[test]
-    fn a_shared_kwh_earns_the_avoided_cost_not_the_market_price() {
-        let hours = Hours::new(1.0);
-        let mut params = params();
-        params.share = Some(sharing(0.4, 1.0));
-        let slot = home_slot(T0, 7.0, 1.0);
-
-        // 3 kWh out: 1 absorbed by the house at 0.4, 2 to the market at 7.
-        let revenue = export_revenue(&slot, AcKwh::new(3.0), hours, &params);
-        assert!(
-            (revenue.get() - (0.4 + 14.0)).abs() < 1e-9,
-            "got {revenue}"
-        );
-
-        // Below the house's appetite everything is shared, at a fraction of the market.
-        let small = export_revenue(&slot, AcKwh::new(0.5), hours, &params);
-        assert!((small.get() - 0.2).abs() < 1e-9, "got {small}");
-
-        // A key below 100 % allocates only that share of the delivery.
-        let mut keyed = params;
-        keyed.share = Some(sharing(0.4, 0.8));
-        let wide = home_slot(T0, 7.0, 10.0);
-        let revenue = export_revenue(&wide, AcKwh::new(3.0), hours, &keyed);
-        assert!(
-            (revenue.get() - (2.4 * 0.4 + 0.6 * 7.0)).abs() < 1e-9,
-            "got {revenue}"
-        );
-    }
-
-    #[test]
-    fn sharing_off_is_the_market_price_on_every_kwh() {
-        let params = params();
-        let slot = home_slot(T0, 7.0, 3.0);
-        let revenue = export_revenue(&slot, AcKwh::new(3.0), Hours::new(1.0), &params);
-        assert!((revenue.get() - 21.0).abs() < 1e-9, "got {revenue}");
-        assert_eq!(terminal_price(&params), params.terminal.czk_per_kwh);
-    }
-
-    #[test]
-    fn the_terminal_row_is_bounded_by_the_shared_value() {
-        let mut params = params();
-        params.share = Some(sharing(0.4, 1.0));
-        assert!((terminal_price(&params).get() - 0.4).abs() < 1e-12);
-        // A shared value above the market's best does not raise the bound.
-        params.share = Some(sharing(9.0, 1.0));
-        assert_eq!(terminal_price(&params), params.terminal.czk_per_kwh);
-    }
-
-    #[test]
-    fn sharing_moves_the_sale_out_of_the_hours_the_house_absorbs() {
-        // Equal-ish prices, so without sharing the sale lands in the higher hour (7.0).
-        // With sharing, the same hour pays 7.0 on the excess but 0.4 on the first 2 kWh,
-        // which is worse than waiting one hour and selling at 6.8 with no house load.
-        let slots = vec![home_slot(T0, 7.0, 2.0), home_slot(T0 + HOUR, 6.8, 0.0)];
-        let shared_slots = slots.clone();
-
-        // A terminal value below both prices, so the only question is *when* to sell.
-        let mut off = params();
-        off.terminal.czk_per_kwh = CzkPerKwh::new(5.0);
-        let without = solve(&problem(slots, 0.30, off)).expect("sharing off");
-        assert!(
-            without.steps[0].ac_kwh > AcKwh::ZERO,
-            "without sharing the higher-priced hour sells, got {:?}",
-            without.steps[0].ac_kwh
-        );
-
-        let mut params = params();
-        params.terminal.czk_per_kwh = CzkPerKwh::new(5.0);
-        params.share = Some(sharing(0.4, 1.0));
-        let with = solve(&problem(shared_slots, 0.30, params)).expect("sharing on");
-        assert!(
-            with.steps[0].ac_kwh.is_zero(),
-            "a shared sale at 0.4 must wait, got {:?}",
-            with.steps[0].ac_kwh
-        );
-        assert!(
-            with.steps[1].ac_kwh > AcKwh::ZERO,
-            "the next hour sells instead, got {:?}",
-            with.steps[1].ac_kwh
-        );
-    }
-
-    #[test]
-    fn a_shared_sale_cannot_earn_more_than_the_market_sale() {
-        let hours = Hours::new(1.0);
-        let mut params = params();
-        params.share = Some(sharing(0.4, 1.0));
-        for home in [0.0, 0.5, 2.0, 40.0] {
-            let slot = home_slot(T0, 7.0, home);
-            let shared = export_revenue(&slot, AcKwh::new(3.0), hours, &params);
-            let market = 7.0 * 3.0;
-            assert!(
-                shared.get() <= market + 1e-9,
-                "home {home}: {shared} beat the market {market}"
-            );
-        }
-    }
-
     // The sleep, as measured on the plant (six December nights and the 2026-11-27/28 off
     // window): awake costs 76 W of import and 55 W out of the pack, asleep costs 22 W out
     // of the pack and no import at all.
@@ -2947,7 +2706,6 @@ mod tests {
                 price_buy: CzkPerKwh::new(price_buy),
                 pv_kw: DcKw::ZERO,
                 load_kw: AcKw::new(0.076),
-                home_kw: AcKw::ZERO,
             })
             .collect()
     }
@@ -3066,13 +2824,5 @@ mod tests {
         assert!(action_set(&standby_params()).contains(&Action::Off));
         assert_eq!(Action::Off.kind(), "off");
         assert_eq!(Action::Off.signed_kw(), 0.0);
-    }
-
-    #[test]
-    fn a_zero_allocation_key_is_refused() {
-        let mut params = params();
-        params.share = Some(sharing(0.4, 0.0));
-        let error = solve(&problem(quarter_hours(2, 5.0), 0.5, params)).expect_err("key 0");
-        assert!(matches!(error, PlanError::InvalidParams(_)), "got {error:?}");
     }
 }

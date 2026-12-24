@@ -187,17 +187,6 @@ enum ConstraintKind {
     Time,
 }
 
-impl ConstraintKind {
-    fn as_str(&self) -> &'static str {
-        match self {
-            ConstraintKind::Switch => "switch",
-            ConstraintKind::Select => "select",
-            ConstraintKind::Number => "number",
-            ConstraintKind::Time => "time",
-        }
-    }
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConstraint {

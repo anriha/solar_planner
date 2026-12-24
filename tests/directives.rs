@@ -276,6 +276,49 @@ fn the_retired_flat_tariff_is_dropped_and_the_spot_charges_default() {
 }
 
 #[test]
+fn a_file_with_the_retired_sharing_keys_loads_and_drops_them() {
+    // The deployed file carried the three EDC sharing knobs after the winter test. They
+    // are gone from the binary now, so a boot must drop them instead of failing on
+    // `deny_unknown_fields` — and the next save must not write them back.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("directives.json");
+    std::fs::write(
+        &path,
+        r#"{"version":34,"planner_enabled":true,"actuator_enabled":true,"disarm":false,
+            "soc_floor":20.0,"soc_ceiling":80.0,"max_power_kw":12.0,
+            "battery_discharge_kw":10.24,"battery_charge_kw":10.24,
+            "buy_vat_pct":21.0,"buy_distribution_czk":2.515,"buy_seller_fee_czk":0.3,
+            "sell_fee_czk":0.5,"sharing_enabled":true,"share_value_czk":3.59,
+            "share_key_pct":100.0,"heating_enabled":true,"forecast_calibration":1.0,
+            "energy_step_kwh":0.32,"action_step_kw":1.2,
+            "reserve_headroom_kwh":0.0,"standby_enabled":false,
+            "standby_min_off_min":30.0,"standby_wake_lead_s":600.0}"#,
+    )
+    .unwrap();
+
+    let loaded = load(&path)
+        .unwrap()
+        .expect("a sharing-era file still loads");
+    assert_eq!(loaded.version, 34, "a migrated load is not an edit");
+    assert!(loaded.planner_enabled);
+
+    save(&path, &loaded).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    for key in [
+        "sharing_enabled",
+        "share_value_czk",
+        "share_key_pct",
+        "heating_enabled",
+    ] {
+        assert!(
+            !raw.contains(key),
+            "the retired sharing key {key} was re-written"
+        );
+    }
+    assert!(raw.contains("sell_fee_czk"));
+}
+
+#[test]
 fn other_unknown_fields_are_still_a_loud_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("directives.json");
@@ -289,7 +332,7 @@ fn other_unknown_fields_are_still_a_loud_error() {
     .unwrap();
     assert!(
         load(&path).is_err(),
-        "only force_mode and buy_price_czk are migrated"
+        "a genuinely unknown field is still rejected"
     );
 }
 
@@ -304,7 +347,7 @@ fn corrupt_file_is_a_loud_error() {
 #[test]
 fn directive_schema_matches_frozen_contract() {
     // serde emits internally-tagged variants with alphabetically sorted keys
-    // (content buffering), so compare parsed JSON, not bytes. The first twenty-one entries
+    // (content buffering), so compare parsed JSON, not bytes. The first nineteen entries
     // are the policy scalars; the rest are the four curves in CURVE_NAMES order, five
     // points × (power, efficiency) each.
     let actual: serde_json::Value =
@@ -323,9 +366,6 @@ fn directive_schema_matches_frozen_contract() {
             {"max":10000.0,"min":0.0,"name":"buy_distribution_czk","nullable":false,"step":0.001,"type":"number","unit":"CZK/kWh"},
             {"max":10000.0,"min":0.0,"name":"buy_seller_fee_czk","nullable":false,"step":0.001,"type":"number","unit":"CZK/kWh"},
             {"max":10000.0,"min":0.0,"name":"sell_fee_czk","nullable":false,"step":0.001,"type":"number","unit":"CZK/kWh"},
-            {"name":"sharing_enabled","type":"bool"},
-            {"label":"Shared kWh value","max":5.0,"min":0.0,"name":"share_value_czk","nullable":false,"step":0.01,"type":"number","unit":"CZK/kWh"},
-            {"label":"Allocation key","max":100.0,"min":0.1,"name":"share_key_pct","nullable":false,"step":1.0,"type":"number","unit":"%"},
             {"max":3.0,"min":0.1,"name":"forecast_calibration","nullable":false,"type":"number"},
             {"max":5.0,"min":0.05,"name":"energy_step_kwh","nullable":false,"type":"number","unit":"kWh"},
             {"max":5.0,"min":0.1,"name":"action_step_kw","nullable":false,"type":"number","unit":"kW"},

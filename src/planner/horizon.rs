@@ -11,7 +11,7 @@
 //!   fetched independently and may be trimmed differently.
 //! * `price_sell = spot − sell_fee`; `price_buy = spot × (1 + VAT) + distribution + seller
 //!   fee`, where the spot is OTE's net quote and only it carries the tax; `load_kw`
-//!   is the plant's own draw (~0.09 kW), not the house.
+//!   is the plant's own draw (~0.09 kW).
 //!
 //! # Refresh policy (2026-11-06, supersedes 2026-11-05)
 //!
@@ -42,7 +42,6 @@ use thiserror::Error;
 use crate::planner::Slot;
 use crate::planner::TerminalValue;
 use crate::planner::forecast::{ForecastError, PvPoint, PvSource};
-use crate::planner::house::HouseProfile;
 use crate::planner::price::{PriceCache, PriceError, PricePoint, PriceSource};
 use crate::units::{AcKw, CzkPerKwh, DcKw};
 
@@ -127,7 +126,6 @@ pub fn assemble(
     pv: &[PvPoint],
     now: i64,
     params: &HorizonParams,
-    house: &HouseProfile,
 ) -> Result<Vec<Slot>, HorizonError> {
     let start = current_mtu_start(now);
     let priced: BTreeMap<i64, &PricePoint> = prices.iter().map(|p| (p.mtu.start, p)).collect();
@@ -165,7 +163,6 @@ pub fn assemble(
                     .map(|point| point.dc_kwh / price.mtu.hours * params.forecast_calibration)
                     .unwrap_or(DcKw::ZERO),
                 load_kw: params.load_kw,
-                home_kw: house.at(*mtu_start),
             }
         })
         .collect();
@@ -216,8 +213,6 @@ pub struct HorizonActor<P: PriceSource, F: PvSource> {
     cache: PriceCache,
     forecast: Vec<PvPoint>,
     params: HorizonParams,
-    /// The fitted house-import table, embedded at build time.
-    house: HouseProfile,
     /// Computed on each successful refresh, from the same fetched window — the terminal
     /// value is a price statistic, so it costs no extra request and no extra clock.
     terminal: Option<TerminalValue>,
@@ -243,7 +238,6 @@ impl<P: PriceSource, F: PvSource> HorizonActor<P, F> {
             cache: PriceCache::default(),
             forecast: Vec::new(),
             params,
-            house: HouseProfile::embedded(),
             terminal: None,
             next_attempt_at: 0,
             failed_attempts: 0,
@@ -263,13 +257,7 @@ impl<P: PriceSource, F: PvSource> HorizonActor<P, F> {
         if self.cache.points().is_empty() {
             return Err(HorizonError::NoPrices);
         }
-        assemble(
-            self.cache.points(),
-            &self.forecast,
-            now,
-            &self.params,
-            &self.house,
-        )
+        assemble(self.cache.points(), &self.forecast, now, &self.params)
     }
 
     /// How old the served window is, in seconds; 0 when nothing has been fetched.
@@ -442,10 +430,6 @@ mod tests {
         }
     }
 
-    fn house() -> HouseProfile {
-        HouseProfile::embedded()
-    }
-
     fn window(count: usize, eur_per_mwh: f64) -> Vec<PricePoint> {
         (0..count)
             .map(|k| price(T0 + k as i64 * 900, eur_per_mwh))
@@ -456,12 +440,12 @@ mod tests {
     fn horizon_starts_at_the_mtu_containing_now() {
         let prices = window(4, 250.0);
 
-        let aligned = assemble(&prices, &[], T0, &params(), &house()).expect("aligned now");
+        let aligned = assemble(&prices, &[], T0, &params()).expect("aligned now");
         assert_eq!(aligned.len(), 4);
         assert_eq!(aligned[0].mtu.start, T0);
 
         // 31 minutes in: the first two MTUs are past, and `now` sits inside the third.
-        let mid = assemble(&prices, &[], T0 + 1900, &params(), &house()).expect("mid-window now");
+        let mid = assemble(&prices, &[], T0 + 1900, &params()).expect("mid-window now");
         assert_eq!(mid.len(), 2);
         assert_eq!(
             mid[0].mtu.start,
@@ -474,7 +458,7 @@ mod tests {
     fn horizon_ends_at_the_last_published_mtu() {
         let prices = window(6, 250.0);
 
-        let horizon = assemble(&prices, &[], T0 + 900, &params(), &house()).expect("assemble");
+        let horizon = assemble(&prices, &[], T0 + 900, &params()).expect("assemble");
 
         assert_eq!(horizon.len(), 5);
         assert_eq!(
@@ -490,7 +474,7 @@ mod tests {
         // Deliberately out of order: a positional zip would put the evening PV first.
         let pv = vec![pv(T0 + 1800, 0.5), pv(T0, 1.5), pv(T0 + 900, 1.0)];
 
-        let horizon = assemble(&prices, &pv, T0, &params(), &house()).expect("assemble");
+        let horizon = assemble(&prices, &pv, T0, &params()).expect("assemble");
 
         // `PvPoint` carries energy, `Slot` carries power: 1.5 kWh in a quarter-hour is 6 kW.
         for (slot, kwh) in horizon.iter().zip([1.5, 1.0, 0.5]) {
@@ -507,7 +491,7 @@ mod tests {
         let prices = window(2, 250.0);
         let pv = vec![pv(T0, 1.0), pv(T0 + 900, 1.0), pv(T0 + 3600, 2.0)];
 
-        let horizon = assemble(&prices, &pv, T0, &params(), &house()).expect("the tail is not fatal");
+        let horizon = assemble(&prices, &pv, T0, &params()).expect("the tail is not fatal");
 
         assert_eq!(horizon.len(), 2, "the horizon ends where the prices do");
         assert_eq!(
@@ -533,7 +517,7 @@ mod tests {
         ];
         let pv = vec![pv(T0, 1.0), pv(T0 + 1800, 1.0)];
 
-        let err = assemble(&prices, &pv, T0, &params(), &house()).expect_err("PV inside a hole");
+        let err = assemble(&prices, &pv, T0, &params()).expect_err("PV inside a hole");
 
         assert!(
             matches!(err, HorizonError::PvWithoutPrice { start } if start == T0 + 1800),
@@ -546,7 +530,7 @@ mod tests {
         let autumn: Vec<PricePoint> = (0..100)
             .map(|k| price(AUTUMN_DST + k * 900, 250.0))
             .collect();
-        let horizon = assemble(&autumn, &[], AUTUMN_DST, &params(), &house()).expect("25-hour day");
+        let horizon = assemble(&autumn, &[], AUTUMN_DST, &params()).expect("25-hour day");
         assert_eq!(horizon.len(), 100, "a 25-hour day is 100 MTUs, never 96");
         assert_eq!(
             horizon.last().expect("non-empty").mtu.start,
@@ -556,7 +540,7 @@ mod tests {
         let spring: Vec<PricePoint> = (0..92)
             .map(|k| price(SPRING_DST + k * 900, 250.0))
             .collect();
-        let horizon = assemble(&spring, &[], SPRING_DST, &params(), &house()).expect("23-hour day");
+        let horizon = assemble(&spring, &[], SPRING_DST, &params()).expect("23-hour day");
         assert_eq!(horizon.len(), 92, "a 23-hour day is 92 MTUs");
     }
 
@@ -567,7 +551,7 @@ mod tests {
         // two VAT-inclusive charges, 2.50 + 0.30, for 10.3625.
         let prices = vec![price(T0, 250.0)];
 
-        let horizon = assemble(&prices, &[], T0, &params(), &house()).expect("assemble");
+        let horizon = assemble(&prices, &[], T0, &params()).expect("assemble");
         let slot = &horizon[0];
 
         assert!(
@@ -593,8 +577,8 @@ mod tests {
         let mut untaxed = params();
         untaxed.buy_vat_pct = 0.0;
 
-        let plain = assemble(&prices, &[], T0, &untaxed, &house()).expect("assemble");
-        let taxed = assemble(&prices, &[], T0, &params(), &house()).expect("assemble");
+        let plain = assemble(&prices, &[], T0, &untaxed).expect("assemble");
+        let taxed = assemble(&prices, &[], T0, &params()).expect("assemble");
 
         assert!(
             (plain[0].price_buy.get() - 12.8).abs() < 1e-9,
@@ -619,7 +603,7 @@ mod tests {
         // 2026-11-10 the buy side's difference carries VAT, the sell side's does not.
         let prices = vec![price(T0, 100.0), price(T0 + 900, 400.0)];
 
-        let horizon = assemble(&prices, &[], T0, &params(), &house()).expect("assemble");
+        let horizon = assemble(&prices, &[], T0, &params()).expect("assemble");
 
         let (first, second) = (&horizon[0], &horizon[1]);
         assert!(
@@ -640,7 +624,7 @@ mod tests {
         // (2.8 in `params`): −7.5 × 1.21 = −9.075 gives −6.275, while −1.25 × 1.21 =
         // −1.5125 still leaves 1.2875 to pay.
         let prices = vec![price(T0, -300.0), price(T0 + 900, -50.0)];
-        let horizon = assemble(&prices, &[], T0, &params(), &house()).expect("assemble");
+        let horizon = assemble(&prices, &[], T0, &params()).expect("assemble");
 
         assert!(
             (horizon[0].price_buy.get() + 6.275).abs() < 1e-9,
