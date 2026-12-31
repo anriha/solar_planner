@@ -19,8 +19,9 @@ JSON document.
 `/metrics` and `/plan.json` are unauthenticated like `/state`; only `/ws` is token-guarded, because
 it is the one interface that can move an actuator.
 
-The periodic full-charge duty is off until `full_charge_interval_days` is set (0 = off; budget in
-`full_charge_budget_czk`). Its last confirmed 100 % observation and current state live beside the
+The periodic full-charge duty is off until `full_charge_interval_days` is set (0 = off; base
+penalty in `full_charge_penalty_czk`, default 30 CZK at one interval, growing as
+`B * (age / T)^2`). Its last confirmed 100 % observation and current state live beside the
 directives file in `full_charge.json`; `/state` and `/metrics` carry the duty status.
 
 ## Layout

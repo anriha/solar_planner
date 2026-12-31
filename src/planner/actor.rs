@@ -245,7 +245,8 @@ struct TickCommand {
     /// lasts until the next refresh (up to `FORECAST_TTL`), and a line per tick would bury
     /// every other message the planner writes.
     pv_veto_w: Option<f64>,
-    /// True when the full-charge duty turned a planned sale from the pack into a hold.
+    /// True when the full-charge duty turned a planned sale from the pack into a hold while
+    /// a 100 % observation was awaiting its confirmation.
     duty_held_sale: bool,
 }
 
@@ -256,6 +257,10 @@ struct TickCommand {
 struct CycleCeiling {
     pct: f64,
     duty_active: bool,
+    /// A fresh 100 % observation is being held until the 60 s confirmation completes. Only
+    /// then does a planned sale have to wait; before the pack is full the growing penalty,
+    /// not the actuator, decides whether selling down to buy back later is worth it.
+    confirming: bool,
 }
 
 /// The registers this tick wants, given the plan and the measured state.
@@ -276,9 +281,11 @@ struct CycleCeiling {
 /// Both overrides leave the published plan as the solved intent: what the plant does is the
 /// override, and the gap between the two is a plan-vs-actual deviation for the ledger.
 ///
-/// 3. **The full-charge duty** (while active, i.e. the pack has not yet reported full) holds
-///    a planned sale from the pack: the plant must reach BMS-full before it sells down
-///    again. The governor's spill is already off through the policy argument.
+/// 3. **The full-charge duty** (while active and a 100 % observation is awaiting the 60 s
+///    confirmation) holds a planned sale from the pack so the two 60 s samples cannot be
+///    split by a sale. Before the pack is full the planned sale is followed: the age-scaled
+///    penalty, not a hard hold, decides whether selling down and buying back later is worth
+///    it. The governor's spill is already off through the policy argument.
 fn tick_command(
     plan: &Plan,
     observed: &BTreeMap<String, Value>,
@@ -316,7 +323,7 @@ fn tick_command(
             desired = actuator::spill_desired(now, &params);
         }
     }
-    let duty_held_sale = ceiling.duty_active && desired.sell_from_pack;
+    let duty_held_sale = ceiling.duty_active && ceiling.confirming && desired.sell_from_pack;
     if duty_held_sale {
         desired = actuator::desired_held(plan, now, &params);
     }
@@ -373,7 +380,7 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
     ) -> Self {
         // The state file is a fact cache, not policy: a corrupt or unreadable record must
         // not crash-loop the bridge and take telemetry down with it. Treating the pack as
-        // never topped can only cause one earlier top, bounded by the duty budget.
+        // never topped can only cause one earlier top, bounded by the age-scaled penalty.
         let full_charge = match FullChargeState::load(&full_charge_path) {
             Ok(Some(state)) => state,
             Ok(None) => FullChargeState::default(),
@@ -550,7 +557,7 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
         self.pv_veto = command.pv_veto_w.is_some();
         if command.duty_held_sale && !self.duty_held {
             eprintln!(
-                "[planner] duty active: planned sale from the pack held until it reaches 100 %"
+                "[planner] duty active: planned sale from the pack held while the 100 % observation awaits confirmation"
             );
         }
         self.duty_held = command.duty_held_sale;
@@ -666,14 +673,27 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
             self.full_charge.last_full_at,
             now,
         );
+        let age_secs = duty::age_seconds(
+            directives.full_charge_interval_days,
+            self.full_charge.last_full_at,
+            now,
+        );
+        let penalty = duty::penalty_czk(
+            directives.full_charge_interval_days,
+            directives.full_charge_penalty_czk,
+            self.full_charge.last_full_at,
+            now,
+        );
         let ceiling_pct = if duty_active {
             FULL_SOC_PCT
         } else {
             directives.soc_ceiling.get()
         };
+        let confirming = duty_active && self.full_since.is_some() && !self.full_latched;
         let ceiling = CycleCeiling {
             pct: ceiling_pct,
             duty_active,
+            confirming,
         };
         if duty_active != self.duty_active {
             let last = self
@@ -682,8 +702,10 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
                 .map_or_else(|| "never".to_string(), |at| at.to_string());
             if duty_active {
                 eprintln!(
-                    "[planner] full-charge duty due (last full: {last}); effective ceiling {ceiling_pct:.0} %, budget {:.0} CZK",
-                    directives.full_charge_budget_czk
+                    "[planner] full-charge duty due (last full: {last}, age {:.1} d); effective ceiling {ceiling_pct:.0} %, penalty {:.1} CZK (base {:.0} CZK)",
+                    age_secs as f64 / 86_400.0,
+                    penalty,
+                    directives.full_charge_penalty_czk
                 );
             } else if !latched {
                 eprintln!(
@@ -698,7 +720,8 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
                 active: duty_active,
                 effective_ceiling_pct: ceiling_pct,
                 interval_days: directives.full_charge_interval_days,
-                budget_czk: directives.full_charge_budget_czk,
+                penalty_czk: directives.full_charge_penalty_czk,
+                effective_penalty_czk: if duty_active { penalty } else { 0.0 },
                 last_full_at: self.full_charge.last_full_at,
             })))
             .send()
@@ -804,7 +827,7 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
             params,
             reserve,
             duty: duty_active.then_some(FullChargeDuty {
-                budget_czk: Czk::new(directives.full_charge_budget_czk),
+                penalty_czk: Czk::new(penalty),
             }),
         };
         let plan = solve(&problem)?;
@@ -970,6 +993,7 @@ mod tests {
             CycleCeiling {
                 pct: 80.0,
                 duty_active: false,
+                confirming: false,
             },
         );
         assert_eq!(command.pv_veto_w, Some(320.0));
@@ -998,6 +1022,7 @@ mod tests {
             CycleCeiling {
                 pct: 80.0,
                 duty_active: false,
+                confirming: false,
             },
         );
         assert_eq!(command.pv_veto_w, Some(320.0));
@@ -1026,6 +1051,7 @@ mod tests {
             CycleCeiling {
                 pct: 80.0,
                 duty_active: false,
+                confirming: false,
             },
         );
         assert_eq!(dark.pv_veto_w, None);
@@ -1041,6 +1067,7 @@ mod tests {
             CycleCeiling {
                 pct: 80.0,
                 duty_active: false,
+                confirming: false,
             },
         );
         assert_eq!(awake.pv_veto_w, None);
@@ -1089,6 +1116,7 @@ mod tests {
             CycleCeiling {
                 pct: 100.0,
                 duty_active: true,
+                confirming: false,
             },
         );
         assert!(!command.desired.sell_from_pack);
@@ -1108,7 +1136,10 @@ mod tests {
     }
 
     #[test]
-    fn a_duty_planned_sale_is_held_until_the_pack_reaches_100() {
+    fn a_duty_planned_sale_before_full_is_followed() {
+        // Before the pack is full the age-scaled penalty decides whether a sale that will
+        // be bought back later is worth it; the actuator must not turn every due-period
+        // sale into a hold.
         let command = tick_command(
             &plan(vec![Action::Export {
                 kw: AcKw::new(10.8),
@@ -1120,12 +1151,38 @@ mod tests {
             CycleCeiling {
                 pct: 100.0,
                 duty_active: true,
+                confirming: false,
+            },
+        );
+        assert!(!command.duty_held_sale);
+        assert!(
+            command.desired.sell_from_pack,
+            "a planned sale before full goes through"
+        );
+    }
+
+    #[test]
+    fn a_duty_planned_sale_is_held_while_confirmation_is_pending() {
+        // A full pack awaiting its second 60 s sample must not be sold out from under the
+        // confirmation; once latched the duty goes inactive and the sale is allowed.
+        let command = tick_command(
+            &plan(vec![Action::Export {
+                kw: AcKw::new(10.8),
+            }]),
+            &observed(0.0),
+            &Directives::default(),
+            T0,
+            100.0,
+            CycleCeiling {
+                pct: 100.0,
+                duty_active: true,
+                confirming: true,
             },
         );
         assert!(command.duty_held_sale);
         assert!(
             !command.desired.sell_from_pack,
-            "a sale would drain the pack away from the anchor"
+            "a sale would split the two confirmation samples"
         );
         assert!(command.desired.sell_surplus);
         assert!(
@@ -1150,6 +1207,7 @@ mod tests {
             CycleCeiling {
                 pct: 100.0,
                 duty_active: true,
+                confirming: false,
             },
         );
         assert!(command.desired.grid_charge);
@@ -1172,6 +1230,7 @@ mod tests {
             CycleCeiling {
                 pct: 100.0,
                 duty_active: true,
+                confirming: false,
             },
         );
         assert!(
@@ -1197,6 +1256,7 @@ mod tests {
             CycleCeiling {
                 pct: 100.0,
                 duty_active: true,
+                confirming: false,
             },
         );
         assert!(

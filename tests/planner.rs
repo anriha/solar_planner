@@ -475,7 +475,11 @@ async fn the_duty_lifts_the_ceiling_and_reports_itself() {
     );
     assert_eq!(duty.effective_ceiling_pct, 100.0);
     assert_eq!(duty.interval_days, 7.0);
-    assert_eq!(duty.budget_czk, 100.0);
+    assert_eq!(duty.penalty_czk, 30.0);
+    assert_eq!(
+        duty.effective_penalty_czk, 270.0,
+        "a missing anchor counts as three intervals: 9 x 30 CZK"
+    );
     assert_eq!(duty.last_full_at, None);
     assert!(
         !dir.path().join("full_charge.json").exists(),
@@ -688,6 +692,49 @@ async fn a_restart_keeps_the_anchor_and_does_not_repeat_the_top() {
     );
     assert_eq!(duty.last_full_at, Some(T0 - 3600));
     assert_eq!(duty.effective_ceiling_pct, 80.0);
+    assert_eq!(duty.effective_penalty_czk, 0.0);
+}
+
+#[tokio::test]
+async fn the_penalty_grows_with_the_age_of_the_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = StateActor::spawn(StateActor::default());
+    let directives = DirectivesActor::spawn(
+        DirectivesActor::new(dir.path().join("directives.json"), state.clone()).unwrap(),
+    );
+    enable_duty(&directives, 7.0).await;
+    let full_path = dir.path().join("full_charge.json");
+    let eight_days = T0 - 8 * 86_400;
+    std::fs::write(
+        &full_path,
+        serde_json::json!({"last_full_at": eight_days}).to_string(),
+    )
+    .unwrap();
+
+    let _ = state
+        .tell(Update::Good(snapshot_with_soc(50.0)))
+        .send()
+        .await;
+    let horizon = HorizonActor::new(
+        FakePrices(window(4, 300.0)),
+        FakePv(Vec::new()),
+        horizon_params(&Directives::default()),
+    );
+    let mut planner = PlannerActor::new(horizon, state.clone(), directives, None, full_path);
+    planner.cycle(T0).await.expect("cycle");
+
+    let payload = state.ask(GetState).await.expect("state actor alive");
+    let duty = payload.full_charge.expect("status");
+    assert!(duty.active, "eight days is past the seven-day interval");
+    assert_eq!(duty.penalty_czk, 30.0, "base penalty at one week");
+    let expected = 30.0 * (8.0_f64 / 7.0).powi(2);
+    assert!(
+        (duty.effective_penalty_czk - expected).abs() < 1e-9,
+        "expected {expected}, got {}",
+        duty.effective_penalty_czk
+    );
+    assert_eq!(duty.last_full_at, Some(eight_days));
+    assert_eq!(duty.effective_ceiling_pct, 100.0);
 }
 
 #[tokio::test]

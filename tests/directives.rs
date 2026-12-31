@@ -35,7 +35,7 @@ fn defaults_are_the_phase_3a_tuning() {
         d.full_charge_interval_days, 0.0,
         "a fresh deploy must not start topping the pack"
     );
-    assert_eq!(d.full_charge_budget_czk, 100.0);
+    assert_eq!(d.full_charge_penalty_czk, 30.0);
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn apply_each_directive_and_bump_version() {
     assert!(d.apply("energy_step_kwh", json!(0.4)).unwrap());
     assert!(d.apply("action_step_kw", json!(1.0)).unwrap());
     assert!(d.apply("full_charge_interval_days", json!(14)).unwrap());
-    assert!(d.apply("full_charge_budget_czk", json!(50)).unwrap());
+    assert!(d.apply("full_charge_penalty_czk", json!(50)).unwrap());
 
     assert!(!d.planner_enabled);
     assert!(d.actuator_enabled);
@@ -75,7 +75,7 @@ fn apply_each_directive_and_bump_version() {
     assert_eq!(d.energy_step_kwh, 0.4);
     assert_eq!(d.action_step_kw, 1.0);
     assert_eq!(d.full_charge_interval_days, 14.0);
-    assert_eq!(d.full_charge_budget_czk, 50.0);
+    assert_eq!(d.full_charge_penalty_czk, 50.0);
     assert_eq!(d.version, 17);
 }
 
@@ -176,8 +176,8 @@ fn numbers_outside_their_range_are_rejected_not_clamped() {
         ("action_step_kw", json!(0.05)),
         ("full_charge_interval_days", json!(-0.1)),
         ("full_charge_interval_days", json!(365.1)),
-        ("full_charge_budget_czk", json!(-0.01)),
-        ("full_charge_budget_czk", json!(1_000.1)),
+        ("full_charge_penalty_czk", json!(-0.01)),
+        ("full_charge_penalty_czk", json!(1_000.1)),
         ("full_charge_interval_days", json!("7")),
     ] {
         assert!(
@@ -319,7 +319,7 @@ fn a_file_with_the_retired_sharing_keys_loads_and_drops_them() {
         loaded.full_charge_interval_days, 0.0,
         "a pre-duty file loads with the duty off"
     );
-    assert_eq!(loaded.full_charge_budget_czk, 100.0);
+    assert_eq!(loaded.full_charge_penalty_czk, 30.0);
 
     save(&path, &loaded).unwrap();
     let raw = std::fs::read_to_string(&path).unwrap();
@@ -335,6 +335,24 @@ fn a_file_with_the_retired_sharing_keys_loads_and_drops_them() {
         );
     }
     assert!(raw.contains("sell_fee_czk"));
+}
+
+#[test]
+fn a_flat_budget_file_loads_at_the_scaled_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("directives.json");
+    let mut value = serde_json::to_value(Directives::default()).unwrap();
+    value["full_charge_budget_czk"] = json!(100);
+    std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
+
+    let loaded = load(&path)
+        .unwrap()
+        .expect("a file from the flat-budget build still loads");
+    assert_eq!(
+        loaded.full_charge_penalty_czk, 30.0,
+        "the retired flat budget is dropped, not reinterpreted"
+    );
+    assert!(loaded.full_charge_interval_days == 0.0);
 }
 
 #[test]
@@ -393,7 +411,7 @@ fn directive_schema_matches_frozen_contract() {
             {"label":"Shortest useful sleep","max":240.0,"min":0.0,"name":"standby_min_off_min","nullable":false,"step":5.0,"type":"number","unit":"min"},
             {"label":"Wake lead before the first awake MTU","max":1800.0,"min":0.0,"name":"standby_wake_lead_s","nullable":false,"step":30.0,"type":"number","unit":"s"},
             {"label":"Full-charge interval (0 = off)","max":365.0,"min":0.0,"name":"full_charge_interval_days","nullable":false,"step":1.0,"type":"number","unit":"days"},
-            {"label":"Full-charge budget per duty","max":1000.0,"min":0.0,"name":"full_charge_budget_czk","nullable":false,"step":10.0,"type":"number","unit":"CZK"},
+            {"label":"Full-charge penalty at 1 week","max":1000.0,"min":0.0,"name":"full_charge_penalty_czk","nullable":false,"step":10.0,"type":"number","unit":"CZK"},
             {"category":"config","group":"efficiency","label":"PV→battery 1 power","max":30.0,"min":0.0,"mode":"box","name":"pv_to_battery_p1_kw","nullable":false,"step":0.01,"type":"number","unit":"kW"},
             {"category":"config","group":"efficiency","label":"PV→battery 1 efficiency","max":100.0,"min":0.0,"mode":"box","name":"pv_to_battery_p1_pct","nullable":false,"step":0.1,"type":"number","unit":"%"},
             {"category":"config","group":"efficiency","label":"PV→battery 2 power","max":30.0,"min":0.0,"mode":"box","name":"pv_to_battery_p2_kw","nullable":false,"step":0.01,"type":"number","unit":"kW"},

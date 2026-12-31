@@ -40,7 +40,8 @@ impl FullChargeState {
 
     /// Load the record. `None` when the file does not exist; a corrupt or unreadable file
     /// is an error the caller turns into "never topped" (the file is a fact cache, not
-    /// policy — losing it can only cause one earlier top, bounded by the duty budget).
+    /// policy — losing it can only cause one earlier top, bounded by the age-scaled
+    /// penalty).
     pub fn load(path: &Path) -> anyhow::Result<Option<Self>> {
         match std::fs::read_to_string(path) {
             Ok(raw) => {
@@ -71,18 +72,55 @@ pub fn due(interval_days: f64, last_full_at: Option<i64>, now: i64) -> bool {
             .is_none_or(|at| now.saturating_sub(at) >= (interval_days * 86_400.0).round() as i64)
 }
 
+/// Age of the anchor in seconds; a missing anchor counts as three intervals, so a fresh
+/// install or a lost state file is treated as a long-overdue pack rather than as age zero.
+pub fn age_seconds(interval_days: f64, last_full_at: Option<i64>, now: i64) -> i64 {
+    if interval_days <= 0.0 || !interval_days.is_finite() {
+        return 0;
+    }
+    match last_full_at {
+        Some(at) => now.saturating_sub(at).max(0),
+        None => (interval_days * 3.0 * 86_400.0).round() as i64,
+    }
+}
+
+/// The terminal shadow penalty for not topping at this age, CZK.
+///
+/// `base_penalty_czk` is the willingness to pay at one interval (`age == T`); the penalty
+/// grows quadratically with age: `B * (age / T)^2`, so two weeks cost 4B, three weeks 9B,
+/// and a missing anchor is pinned at 3T = 9B. An existing older anchor keeps growing. The
+/// caller applies it only while the duty is due; a zero or non-finite base disables it.
+pub fn penalty_czk(
+    interval_days: f64,
+    base_penalty_czk: f64,
+    last_full_at: Option<i64>,
+    now: i64,
+) -> f64 {
+    if interval_days <= 0.0
+        || !interval_days.is_finite()
+        || !base_penalty_czk.is_finite()
+        || base_penalty_czk <= 0.0
+    {
+        return 0.0;
+    }
+    let x = age_seconds(interval_days, last_full_at, now) as f64 / (interval_days * 86_400.0);
+    base_penalty_czk * x * x
+}
+
 /// The duty's state for one planning cycle, projected to `/state`, metrics and HA.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FullChargeStatus {
     /// Due and not yet complete: the effective ceiling is 100 %, the governor spill is
-    /// suppressed and a planned sale from the pack is held.
+    /// suppressed and a planned sale is held while a 100 % observation awaits confirmation.
     pub active: bool,
     /// The ceiling this cycle's solve and TOU targets used.
     pub effective_ceiling_pct: f64,
     /// Configured interval; 0 turns the duty off.
     pub interval_days: f64,
-    /// Operator's willingness to pay for one top, CZK.
-    pub budget_czk: f64,
+    /// Base penalty at one interval, CZK: the operator's B in `B * (age / T)^2`.
+    pub penalty_czk: f64,
+    /// Penalty applied to a not-topped terminal row this cycle, CZK; 0 when not active.
+    pub effective_penalty_czk: f64,
     /// Unix seconds of the last telemetry observation at 100 %.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_full_at: Option<i64>,
@@ -169,5 +207,40 @@ mod tests {
         // Fractional days are accepted and rounded to whole seconds.
         assert!(due(0.5, Some(now - 43_200), now));
         assert!(!due(0.5, Some(now - 43_199), now));
+    }
+
+    #[test]
+    fn a_missing_anchor_counts_as_three_intervals() {
+        let now = 1_798_700_000;
+        let week = 7 * 86_400;
+        assert_eq!(age_seconds(7.0, None, now), 3 * week);
+        assert_eq!(age_seconds(7.0, Some(now - 3600), now), 3600);
+        assert_eq!(age_seconds(7.0, Some(now + 3600), now), 0);
+        assert_eq!(age_seconds(0.0, None, now), 0);
+        assert_eq!(age_seconds(0.0, Some(now - week), now), 0);
+    }
+
+    #[test]
+    fn the_penalty_is_quadratic_in_age_and_nine_b_when_missing() {
+        let now = 1_798_700_000;
+        let day = 86_400;
+        let b = 30.0;
+        let at = |age_days: f64| now - (age_days * day as f64) as i64;
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+
+        assert!(close(penalty_czk(7.0, b, Some(at(7.0)), now), 30.0));
+        assert!(close(penalty_czk(7.0, b, Some(at(14.0)), now), 120.0));
+        assert!(close(penalty_czk(7.0, b, Some(at(21.0)), now), 270.0));
+        assert!(close(
+            penalty_czk(7.0, b, Some(at(8.0)), now),
+            b * (8.0_f64 / 7.0_f64).powi(2)
+        ));
+        assert!(close(penalty_czk(7.0, b, None, now), 270.0));
+
+        // A future anchor (clock stepped back) has no age and therefore no penalty.
+        assert_eq!(penalty_czk(7.0, b, Some(now + 3600), now), 0.0);
+        // Interval 0 is off; a zero base disables the hinge.
+        assert_eq!(penalty_czk(0.0, b, Some(at(30.0)), now), 0.0);
+        assert_eq!(penalty_czk(7.0, 0.0, Some(at(30.0)), now), 0.0);
     }
 }

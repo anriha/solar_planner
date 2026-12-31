@@ -296,10 +296,17 @@ pub fn render(state: &StatePayload, now: i64) -> String {
         );
         family(
             &mut out,
-            "solar_full_charge_budget_czk",
+            "solar_full_charge_penalty_czk",
             "gauge",
-            "Willingness to pay for one due top, CZK",
-            duty.budget_czk,
+            "Base full-charge penalty at one interval, CZK",
+            duty.penalty_czk,
+        );
+        family(
+            &mut out,
+            "solar_full_charge_effective_penalty_czk",
+            "gauge",
+            "Age-scaled full-charge penalty applied this cycle, CZK; 0 when not active",
+            duty.effective_penalty_czk,
         );
         if let Some(at) = duty.last_full_at {
             family(
@@ -869,8 +876,9 @@ mod tests {
             active: true,
             effective_ceiling_pct: 100.0,
             interval_days: 7.0,
-            budget_czk: 100.0,
-            last_full_at: Some(NOON - 3600),
+            penalty_czk: 30.0,
+            effective_penalty_czk: 120.0,
+            last_full_at: Some(NOON - 14 * 86_400),
         });
         let text = render(&payload, NOON);
         assert_eq!(
@@ -886,12 +894,16 @@ mod tests {
             Some("solar_full_charge_interval_days 7")
         );
         assert_eq!(
-            line(&text, "solar_full_charge_budget_czk"),
-            Some("solar_full_charge_budget_czk 100")
+            line(&text, "solar_full_charge_penalty_czk"),
+            Some("solar_full_charge_penalty_czk 30")
+        );
+        assert_eq!(
+            line(&text, "solar_full_charge_effective_penalty_czk"),
+            Some("solar_full_charge_effective_penalty_czk 120")
         );
         assert_eq!(
             line(&text, "solar_full_charge_age_seconds"),
-            Some("solar_full_charge_age_seconds 3600")
+            Some("solar_full_charge_age_seconds 1209600")
         );
     }
 }

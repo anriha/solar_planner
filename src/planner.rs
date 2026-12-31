@@ -497,14 +497,15 @@ pub struct Problem {
     pub duty: Option<FullChargeDuty>,
 }
 
-/// The operator's willingness to pay for one due top, CZK.
+/// The penalty for not topping while the duty is due, CZK.
 ///
 /// The hinge is applied on the terminal row of the "not topped" half; it is a shadow
 /// value, not cash, so it never enters a step's `net_czk` or the plan's
-/// `expected_net_czk`.
+/// `expected_net_czk`. The caller evaluates the age-scaled penalty once per solve, so one
+/// `FullChargeDuty` describes one planning cycle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FullChargeDuty {
-    pub budget_czk: Czk,
+    pub penalty_czk: Czk,
 }
 
 /// The one instant the pack must be at or below a level, and that level.
@@ -665,7 +666,7 @@ pub struct ValueTable {
     /// `rows[t][i]` = `V_t(levels[i])`.
     rows: Vec<Vec<Czk>>,
     /// `V_t` for a pack that has **not** touched full since the duty began: the same grid
-    /// and horizon as `rows`, with `budget_czk` subtracted from the terminal row. `None`
+    /// and horizon as `rows`, with `penalty_czk` subtracted from the terminal row. `None`
     /// when no duty was active, so the ordinary table is exactly as before.
     not_topped: Option<Vec<Vec<Czk>>>,
     /// Energy at or above which a state counts as topped. Set only when the hinge is
@@ -917,18 +918,18 @@ pub fn build_value_table(problem: &Problem) -> Result<ValueTable, PlanError> {
         return Err(PlanError::EmptyHorizon);
     }
     validate_params(params)?;
-    // A zero (or absent) budget is no hinge; a negative or non-finite one is a wiring
+    // A zero (or absent) penalty is no hinge; a negative or non-finite one is a wiring
     // error, not a policy. The duty is only meaningful with the effective ceiling at
     // 100 %, because otherwise the pack cannot reach the topped threshold at all.
     let duty = match problem.duty {
         Some(d) => {
-            let budget = d.budget_czk.get();
-            if !budget.is_finite() || budget < 0.0 {
+            let penalty = d.penalty_czk.get();
+            if !penalty.is_finite() || penalty < 0.0 {
                 return Err(PlanError::InvalidParams(
-                    "full-charge duty budget must be finite and non-negative".to_string(),
+                    "full-charge duty penalty must be finite and non-negative".to_string(),
                 ));
             }
-            (d.budget_czk > Czk::ZERO).then_some(d)
+            (d.penalty_czk > Czk::ZERO).then_some(d)
         }
         None => None,
     };
@@ -995,7 +996,7 @@ pub fn build_value_table(problem: &Problem) -> Result<ValueTable, PlanError> {
     rows[horizon] = terminal_row(Czk::ZERO);
     let mut not_topped: Option<Vec<Vec<Czk>>> = duty.map(|_| vec![Vec::new(); horizon + 1]);
     if let (Some(d), Some(rows0)) = (duty, not_topped.as_mut()) {
-        rows0[horizon] = terminal_row(d.budget_czk);
+        rows0[horizon] = terminal_row(d.penalty_czk);
     }
 
     for index in (0..horizon).rev() {
@@ -2971,9 +2972,9 @@ mod tests {
         }
     }
 
-    fn with_duty(mut problem: Problem, budget_czk: f64) -> Problem {
+    fn with_duty(mut problem: Problem, penalty_czk: f64) -> Problem {
         problem.duty = Some(FullChargeDuty {
-            budget_czk: Czk::new(budget_czk),
+            penalty_czk: Czk::new(penalty_czk),
         });
         problem
     }
@@ -2982,7 +2983,7 @@ mod tests {
     fn a_pack_at_99_percent_is_not_topped_and_buys_the_last_percent() {
         // The operator completes on telemetry 100 %, and 99 % is a 17–59 min absorption
         // plateau, not an anchor. The hinge must therefore require the full pack: from
-        // 99 % the DP buys the last 0.32 kWh when the budget covers it.
+        // 99 % the DP buys the last 0.32 kWh when the penalty covers it.
         let plan = solve(&with_duty(
             problem(hourly(&[1.0], 0.0, 0.0), 0.99, duty_params()),
             100.0,
@@ -3002,9 +3003,9 @@ mod tests {
     }
 
     #[test]
-    fn the_hinge_buys_the_top_only_when_the_budget_covers_it() {
+    fn the_hinge_buys_the_top_only_when_the_penalty_covers_it() {
         // Headroom from 80 % is 6.4 kWh; buy 10, terminal 4. Filling costs 64 CZK and adds
-        // 25.6 CZK of salvage, so the budget crosses break-even at 38.4 CZK.
+        // 25.6 CZK of salvage, so the penalty crosses break-even at 38.4 CZK.
         let mut params = duty_params();
         params.terminal = TerminalValue {
             czk_per_kwh: CzkPerKwh::new(4.0),
@@ -3021,7 +3022,7 @@ mod tests {
         .expect("solve");
         assert!(
             matches!(small.steps[0].action, Action::Idle),
-            "a budget below the cost of the top forfeits in the table: {:?}",
+            "a penalty below the cost of the top forfeits in the table: {:?}",
             small.steps[0].action
         );
         assert!((small.steps[0].energy_after_kwh.get() - 25.6).abs() < 1e-9);
@@ -3033,7 +3034,7 @@ mod tests {
         let big = solve(&with_duty(problem(slots, 0.80, params), 40.0)).expect("solve");
         assert!(
             matches!(big.steps[0].action, Action::Import { .. }),
-            "a budget above the cost pays for the top: {:?}",
+            "a penalty above the cost pays for the top: {:?}",
             big.steps[0].action
         );
         assert!(big.steps[0].energy_after_kwh.get() >= CAPACITY - 1e-9);
@@ -3101,7 +3102,7 @@ mod tests {
     }
 
     #[test]
-    fn the_duty_rejects_a_bad_budget_or_a_lowered_ceiling() {
+    fn the_duty_rejects_a_bad_penalty_or_a_lowered_ceiling() {
         let slots = hourly(&[1.0], 0.0, 0.0);
         let normal = problem(slots, 0.5, params());
         assert!(
@@ -3116,17 +3117,17 @@ mod tests {
                 build_value_table(&with_duty(normal.clone(), -1.0)),
                 Err(PlanError::InvalidParams(_))
             ),
-            "a negative budget is a wiring error"
+            "a negative penalty is a wiring error"
         );
         assert!(
             matches!(
                 build_value_table(&with_duty(normal.clone(), f64::NAN)),
                 Err(PlanError::InvalidParams(_))
             ),
-            "a non-finite budget is a wiring error"
+            "a non-finite penalty is a wiring error"
         );
 
-        // A zero budget is the off switch: no hinge, and no requirement on the ceiling.
+        // A zero penalty is the off switch for the hinge: no requirement on the ceiling.
         let plain = solve(&normal).expect("solve");
         let zero = solve(&with_duty(normal, 0.0)).expect("solve");
         let a: Vec<Action> = plain.steps.iter().map(|s| s.action).collect();

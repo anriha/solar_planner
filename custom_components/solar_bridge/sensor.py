@@ -203,7 +203,8 @@ class FullChargeSensor(CoordinatorEntity[DataUpdateCoordinator[Any]], SensorEnti
             "last_full_at": _moment(duty.get("last_full_at")),
             "effective_ceiling_pct": duty.get("effective_ceiling_pct"),
             "interval_days": duty.get("interval_days"),
-            "budget_czk": duty.get("budget_czk"),
+            "penalty_czk": duty.get("penalty_czk"),
+            "effective_penalty_czk": duty.get("effective_penalty_czk"),
             "active": duty.get("active"),
         }
 
