@@ -334,6 +334,22 @@ pub struct Directives {
     /// 08:58, so the unit is up within minutes; 600 s covers a cold start with margin.
     #[serde(default = "default_standby_wake_lead_s")]
     pub standby_wake_lead_s: f64,
+    /// Days between deliberate charges to 100 %, or 0 to turn the duty off.
+    ///
+    /// When due, the planner raises its effective ceiling to 100 % and pays up to
+    /// `full_charge_budget_czk` to touch full before the horizon ends. The pack's BMS
+    /// re-anchors its state-of-charge counter at full, so the duty is a correctness
+    /// feature for the planner's own energy accounting, not a balancing routine.
+    ///
+    /// `serde(default)` keeps a `directives.json` written before this existed loading with
+    /// the duty off: an upgrade changes no plan until the operator sets an interval.
+    #[serde(default)]
+    pub full_charge_interval_days: f64,
+    /// What one due top may cost, CZK. Only the DP's terminal hinge reads it, and the
+    /// operator's overall spend on a top is bounded by it: an event whose cheapest top
+    /// costs more rolls over instead of buying the spike.
+    #[serde(default = "default_full_charge_budget_czk")]
+    pub full_charge_budget_czk: f64,
     /// The four conversion paths the DP prices. Each is a list of editable
     /// `(power, efficiency)` points; see [`PathCurve`]. `serde(default)` carries the
     /// measured curves into a `directives.json` written before they were configurable.
@@ -377,6 +393,10 @@ fn default_standby_wake_lead_s() -> f64 {
     600.0
 }
 
+fn default_full_charge_budget_czk() -> f64 {
+    100.0
+}
+
 impl Default for Directives {
     fn default() -> Self {
         let percent = |value: f64| Percent::try_from(value).expect("static bound");
@@ -402,6 +422,8 @@ impl Default for Directives {
             standby_enabled: false,
             standby_min_off_min: default_standby_min_off_min(),
             standby_wake_lead_s: default_standby_wake_lead_s(),
+            full_charge_interval_days: 0.0,
+            full_charge_budget_czk: default_full_charge_budget_czk(),
             pv_to_battery: default_pv_to_battery(),
             pv_to_grid: default_pv_to_grid(),
             battery_to_grid: default_battery_to_grid(),
@@ -600,6 +622,14 @@ impl Directives {
             "standby_wake_lead_s" => set(
                 &mut self.standby_wake_lead_s,
                 number_in(&value, name, 0.0..=1_800.0)?,
+            ),
+            "full_charge_interval_days" => set(
+                &mut self.full_charge_interval_days,
+                number_in(&value, name, 0.0..=365.0)?,
+            ),
+            "full_charge_budget_czk" => set(
+                &mut self.full_charge_budget_czk,
+                number_in(&value, name, 0.0..=1_000.0)?,
             ),
             _ => return Err(ApplyError::Unknown(name.to_string())),
         };
@@ -1098,6 +1128,24 @@ pub fn directive_schema() -> serde_json::Value {
             unit: Some("s"),
             step: Some(30.0),
             label: Some("Wake lead before the first awake MTU"),
+        },
+        DirectiveSpec::Number {
+            name: "full_charge_interval_days",
+            min: 0.0,
+            max: 365.0,
+            nullable: false,
+            unit: Some("days"),
+            step: Some(1.0),
+            label: Some("Full-charge interval (0 = off)"),
+        },
+        DirectiveSpec::Number {
+            name: "full_charge_budget_czk",
+            min: 0.0,
+            max: 1_000.0,
+            nullable: false,
+            unit: Some("CZK"),
+            step: Some(10.0),
+            label: Some("Full-charge budget per duty"),
         },
     ];
     specs.extend(curve_specs());

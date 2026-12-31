@@ -43,6 +43,7 @@ use crate::units::{AcKw, AcKwh, Czk, CzkPerKwh, DcKw, DcKwh, Hours, Quantity};
 
 pub mod actor;
 pub mod actuator;
+pub mod duty;
 pub mod forecast;
 pub mod governor;
 pub mod horizon;
@@ -491,6 +492,19 @@ pub struct Problem {
     /// The headroom deadline, when the reserve is on and the horizon reaches it
     /// ([`reserve::boundary`]).
     pub reserve: Option<Reserve>,
+    /// A due full-charge event: enables the `(energy, topped)` state and the terminal
+    /// hinge. `None` is the ordinary one-state planner.
+    pub duty: Option<FullChargeDuty>,
+}
+
+/// The operator's willingness to pay for one due top, CZK.
+///
+/// The hinge is applied on the terminal row of the "not topped" half; it is a shadow
+/// value, not cash, so it never enters a step's `net_czk` or the plan's
+/// `expected_net_czk`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FullChargeDuty {
+    pub budget_czk: Czk,
 }
 
 /// The one instant the pack must be at or below a level, and that level.
@@ -650,6 +664,15 @@ pub struct ValueTable {
     levels: Vec<DcKwh>,
     /// `rows[t][i]` = `V_t(levels[i])`.
     rows: Vec<Vec<Czk>>,
+    /// `V_t` for a pack that has **not** touched full since the duty began: the same grid
+    /// and horizon as `rows`, with `budget_czk` subtracted from the terminal row. `None`
+    /// when no duty was active, so the ordinary table is exactly as before.
+    not_topped: Option<Vec<Vec<Czk>>>,
+    /// Energy at or above which a state counts as topped. Set only when the hinge is
+    /// active: the full pack, because the operator latches completion on telemetry 100 %
+    /// and a lower threshold would let the solver stop one step short while the register
+    /// still reads 99.
+    threshold: Option<DcKwh>,
     /// Uniform spacing of the normal band, used by [`ValueTable::marginal`].
     step: DcKwh,
     /// The reserve boundary: the row it clamps and the highest level that row still allows.
@@ -668,9 +691,24 @@ impl ValueTable {
         &self.levels
     }
 
-    /// `V_t` at an arbitrary energy, linearly interpolated between levels.
+    /// `V_t` at an arbitrary energy on the topped half, linearly interpolated between
+    /// levels. Being at or above the threshold implies topped even if the caller passed
+    /// `false` to [`Self::at_state`].
     pub fn at(&self, index: usize, energy_kwh: DcKwh) -> Czk {
-        value_at(&self.rows[index], &self.levels, energy_kwh)
+        self.at_state(index, energy_kwh, true)
+    }
+
+    /// `V_t` on the named half. When the duty is off this is [`Self::at`]; when it is on,
+    /// the not-topped half is the terminal-hinge table.
+    pub fn at_state(&self, index: usize, energy_kwh: DcKwh, topped: bool) -> Czk {
+        let topped = topped
+            || self
+                .threshold
+                .is_some_and(|t| energy_kwh >= t - DcKwh::new(1e-9));
+        match (&self.not_topped, topped) {
+            (Some(rows0), false) => value_at(&rows0[index], &self.levels, energy_kwh),
+            _ => value_at(&self.rows[index], &self.levels, energy_kwh),
+        }
     }
 
     /// Marginal value of one more kWh at the start of MTU `index` (CZK/kWh), i.e.
@@ -683,6 +721,14 @@ impl ValueTable {
     /// is not storable, and reading it across the infeasibility penalty would report a price
     /// of −10¹² instead of the value of the headroom.
     pub fn marginal(&self, index: usize, energy_kwh: DcKwh) -> CzkPerKwh {
+        self.marginal_state(index, energy_kwh, true)
+    }
+
+    /// Marginal value on the named half. The forward difference is taken within the state
+    /// row unless the step crosses the topped threshold, in which case the ahead value is
+    /// read on the topped half: crossing into full earns the hinge, which is why the
+    /// marginal at the last step can far exceed the terminal price.
+    pub fn marginal_state(&self, index: usize, energy_kwh: DcKwh, topped: bool) -> CzkPerKwh {
         let next = index + 1;
         if next >= self.rows.len() || self.levels.len() < 2 {
             return CzkPerKwh::ZERO;
@@ -700,8 +746,8 @@ impl ValueTable {
         if ahead_energy <= energy_kwh {
             return CzkPerKwh::ZERO;
         }
-        let ahead = value_at(&self.rows[next], &self.levels, ahead_energy);
-        let here = value_at(&self.rows[next], &self.levels, energy_kwh);
+        let ahead = self.at_state(next, ahead_energy, topped);
+        let here = self.at_state(next, energy_kwh, topped);
         CzkPerKwh::new((ahead - here).get() / (ahead_energy - energy_kwh).get())
     }
 }
@@ -735,6 +781,20 @@ fn value_at(row: &[Czk], levels: &[DcKwh], energy_kwh: DcKwh) -> Czk {
 /// better reference.)
 fn salvage_energy(level: DcKwh, params: &Params) -> AcKwh {
     AcKwh::new(level.get() * params.battery_to_grid.at(params.battery_discharge_max_kw))
+}
+
+/// Whether this MTU's charge filled the pack to the full state (100 % capacity).
+///
+/// The pack's own draw is subtracted after the charge, so a charge that fills the last
+/// kWh lands at `capacity - idle · hours`; adding that draw back is what "the charge
+/// filled the remaining headroom" means. A pack that was merely near full and idled there
+/// does not satisfy this, and a lower effective ceiling never can.
+fn reached_full(energy_after: DcKwh, action: Action, params: &Params, hours: Hours) -> bool {
+    let idle = match action {
+        Action::Off => params.standby_asleep_pack_kw.unwrap_or(DcKw::ZERO),
+        _ => params.pack_idle_kw,
+    };
+    energy_after + idle * hours >= params.capacity_kwh - DcKwh::new(1e-9)
 }
 
 /// Revenue minus cost of one MTU: money is a function of the metered AC only, less the
@@ -857,6 +917,26 @@ pub fn build_value_table(problem: &Problem) -> Result<ValueTable, PlanError> {
         return Err(PlanError::EmptyHorizon);
     }
     validate_params(params)?;
+    // A zero (or absent) budget is no hinge; a negative or non-finite one is a wiring
+    // error, not a policy. The duty is only meaningful with the effective ceiling at
+    // 100 %, because otherwise the pack cannot reach the topped threshold at all.
+    let duty = match problem.duty {
+        Some(d) => {
+            let budget = d.budget_czk.get();
+            if !budget.is_finite() || budget < 0.0 {
+                return Err(PlanError::InvalidParams(
+                    "full-charge duty budget must be finite and non-negative".to_string(),
+                ));
+            }
+            (d.budget_czk > Czk::ZERO).then_some(d)
+        }
+        None => None,
+    };
+    if duty.is_some() && params.soc_ceiling < 1.0 {
+        return Err(PlanError::InvalidParams(
+            "a full-charge duty needs an effective ceiling of 100 %".to_string(),
+        ));
+    }
 
     let floor = params.capacity_kwh * params.soc_floor;
     let ceiling = params.capacity_kwh * params.soc_ceiling;
@@ -886,6 +966,9 @@ pub fn build_value_table(problem: &Problem) -> Result<ValueTable, PlanError> {
 
     let actions = action_set(params);
     let horizon = problem.slots.len();
+    // The topped threshold is the full pack: the operator latches completion on telemetry
+    // 100 %, and with the ceiling raised to 100 % the capacity is always the top level.
+    let threshold = duty.map(|_| params.capacity_kwh);
 
     // The reserve boundary: one row, clamped. Every level above the target is infeasible
     // there, and because the rows are built backward the clamp propagates into every earlier
@@ -902,11 +985,18 @@ pub fn build_value_table(problem: &Problem) -> Result<ValueTable, PlanError> {
             .map(|index| (index, allowed_level(&levels, reserve.max_energy_kwh)))
     });
 
+    let terminal_row = |penalty: Czk| -> Vec<Czk> {
+        levels
+            .iter()
+            .map(|&level| params.terminal.czk_per_kwh * salvage_energy(level, params) - penalty)
+            .collect()
+    };
     let mut rows: Vec<Vec<Czk>> = vec![Vec::new(); horizon + 1];
-    rows[horizon] = levels
-        .iter()
-        .map(|&level| params.terminal.czk_per_kwh * salvage_energy(level, params))
-        .collect();
+    rows[horizon] = terminal_row(Czk::ZERO);
+    let mut not_topped: Option<Vec<Vec<Czk>>> = duty.map(|_| vec![Vec::new(); horizon + 1]);
+    if let (Some(d), Some(rows0)) = (duty, not_topped.as_mut()) {
+        rows0[horizon] = terminal_row(d.budget_czk);
+    }
 
     for index in (0..horizon).rev() {
         let slot = &problem.slots[index];
@@ -917,9 +1007,13 @@ pub fn build_value_table(problem: &Problem) -> Result<ValueTable, PlanError> {
         let curtailment_price =
             best_later_price(&problem.slots[index + 1..], params).max(CzkPerKwh::ZERO);
         let mut row = Vec::with_capacity(levels.len());
+        let mut row0 = not_topped
+            .as_ref()
+            .map(|_| Vec::with_capacity(levels.len()));
 
         for &energy in &levels {
             let mut best: Option<Czk> = None;
+            let mut best0: Option<Czk> = None;
 
             for &action in &actions {
                 let flow = next_energy_hours(energy, slot, action, params, hours);
@@ -932,13 +1026,26 @@ pub fn build_value_table(problem: &Problem) -> Result<ValueTable, PlanError> {
                 }
 
                 let after = flow.energy_after_kwh.clamp(lowest, highest);
-                let value = money(slot, &flow, curtailment_price)
-                    + value_at(&rows[index + 1], &levels, after);
+                let earned = money(slot, &flow, curtailment_price);
+                let value = earned + value_at(&rows[index + 1], &levels, after);
 
                 best = Some(match best {
                     Some(current) if current >= value => current,
                     _ => value,
                 });
+
+                if let (Some(_), Some(rows0_next)) = (duty, not_topped.as_ref()) {
+                    let future = if reached_full(flow.energy_after_kwh, action, params, hours) {
+                        value_at(&rows[index + 1], &levels, after)
+                    } else {
+                        value_at(&rows0_next[index + 1], &levels, after)
+                    };
+                    let value0 = earned + future;
+                    best0 = Some(match best0 {
+                        Some(current) if current >= value0 => current,
+                        _ => value0,
+                    });
+                }
             }
 
             let value = best.ok_or(PlanError::NoFeasibleAction {
@@ -946,9 +1053,15 @@ pub fn build_value_table(problem: &Problem) -> Result<ValueTable, PlanError> {
                 energy_kwh: energy,
             })?;
             row.push(value);
+            if let (Some(value0), Some(out)) = (best0, row0.as_mut()) {
+                out.push(value0);
+            }
         }
 
         rows[index] = row;
+        if let (Some(out), Some(rows0)) = (row0, not_topped.as_mut()) {
+            rows0[index] = out;
+        }
 
         if let Some((row, allowed)) = boundary_row
             && row == index
@@ -956,12 +1069,19 @@ pub fn build_value_table(problem: &Problem) -> Result<ValueTable, PlanError> {
             for value in rows[index].iter_mut().skip(allowed + 1) {
                 *value = Czk::new(INFEASIBLE_CZK);
             }
+            if let Some(rows0) = not_topped.as_mut() {
+                for value in rows0[index].iter_mut().skip(allowed + 1) {
+                    *value = Czk::new(INFEASIBLE_CZK);
+                }
+            }
         }
     }
 
     Ok(ValueTable {
         levels,
         rows,
+        not_topped,
+        threshold,
         step,
         boundary: boundary_row,
     })
@@ -1016,6 +1136,7 @@ pub fn solve(problem: &Problem) -> Result<Plan, PlanError> {
     let actions = action_set(params);
     let lowest = table.levels()[0];
     let highest = *table.levels().last().expect("levels is non-empty");
+    let threshold = table.threshold;
 
     // Start from the measured energy, not a clamp into the policy band: a pack at 15 % is
     // planned at 15 % (and the floor still forbids exporting below 20 %).
@@ -1024,6 +1145,7 @@ pub fn solve(problem: &Problem) -> Result<Plan, PlanError> {
         .max(DcKwh::ZERO)
         .min(params.capacity_kwh)
         .clamp(lowest, highest);
+    let mut topped = threshold.is_some_and(|t| energy >= t - DcKwh::new(1e-9));
     let mut steps = Vec::with_capacity(problem.slots.len());
     let mut net = Czk::ZERO;
 
@@ -1032,7 +1154,7 @@ pub fn solve(problem: &Problem) -> Result<Plan, PlanError> {
         // Same per-MTU shadow price the backward pass used, so the walk and the table agree.
         let curtailment_price =
             best_later_price(&problem.slots[index + 1..], params).max(CzkPerKwh::ZERO);
-        let mut best: Option<(Czk, Action, Flow, DcKwh)> = None;
+        let mut best: Option<(Czk, Action, Flow, DcKwh, bool)> = None;
 
         for &action in &actions {
             let flow = next_energy_hours(energy, slot, action, params, hours);
@@ -1042,7 +1164,11 @@ pub fn solve(problem: &Problem) -> Result<Plan, PlanError> {
             }
 
             let after = flow.energy_after_kwh.clamp(lowest, highest);
-            let value = money(slot, &flow, curtailment_price) + table.at(index + 1, after);
+            let next_topped = topped
+                || threshold
+                    .is_some_and(|_| reached_full(flow.energy_after_kwh, action, params, hours));
+            let value = money(slot, &flow, curtailment_price)
+                + table.at_state(index + 1, after, next_topped);
 
             let better = match best {
                 Some((current, ..)) => value > current,
@@ -1050,11 +1176,11 @@ pub fn solve(problem: &Problem) -> Result<Plan, PlanError> {
             };
 
             if better {
-                best = Some((value, action, flow, after));
+                best = Some((value, action, flow, after, next_topped));
             }
         }
 
-        let Some((_, action, flow, after)) = best else {
+        let Some((_, action, flow, after, next_topped)) = best else {
             return Err(PlanError::NoFeasibleAction {
                 index,
                 energy_kwh: energy,
@@ -1062,7 +1188,7 @@ pub fn solve(problem: &Problem) -> Result<Plan, PlanError> {
         };
 
         let earned = money(slot, &flow, curtailment_price);
-        let marginal = table.marginal(index, energy);
+        let marginal = table.marginal_state(index, energy, topped);
 
         steps.push(PlanStep {
             mtu: slot.mtu,
@@ -1088,6 +1214,7 @@ pub fn solve(problem: &Problem) -> Result<Plan, PlanError> {
 
         net += earned;
         energy = after;
+        topped = next_topped;
     }
 
     let last = &problem.slots[problem.slots.len() - 1];
@@ -1266,9 +1393,7 @@ pub fn next_energy_hours(
     // never offers it (`standby_asleep_pack_kw` is `None`), and a direct caller asking
     // anyway gets the literal "off" behaviour with a free pack, not a silent hold.
     if let Action::Off = action {
-        let asleep = params
-            .standby_asleep_pack_kw
-            .unwrap_or(DcKw::ZERO);
+        let asleep = params.standby_asleep_pack_kw.unwrap_or(DcKw::ZERO);
         let pv_ac = params.pv_to_grid.through(slot.pv_kw);
         return Flow {
             energy_after_kwh: energy_kwh - asleep * hours,
@@ -1413,7 +1538,8 @@ pub fn next_energy_hours(
     Flow {
         // The pack's own draw leaves with the commanded flows: it is taken whether the
         // plant trades or not, so it is neither a demand the grid covers nor a sale.
-        energy_after_kwh: energy_kwh + to_pack * hours - from_pack * hours
+        energy_after_kwh: energy_kwh + to_pack * hours
+            - from_pack * hours
             - params.pack_idle_kw * hours,
         ac_out_kwh: ac_out * hours,
         // Everything the meter supplied: the part that went straight to the bus because the
@@ -1508,6 +1634,7 @@ mod tests {
             now,
             params,
             reserve: None,
+            duty: None,
         }
     }
 
@@ -2193,7 +2320,10 @@ mod tests {
             &lossy,
         );
         assert!(
-            (flow.energy_after_kwh - DcKwh::new(20.0 - 1.0 / 0.9)).abs().get() < 1e-9,
+            (flow.energy_after_kwh - DcKwh::new(20.0 - 1.0 / 0.9))
+                .abs()
+                .get()
+                < 1e-9,
             "a sell pays for the load in pack-side kWh: got {}",
             flow.energy_after_kwh
         );
@@ -2486,6 +2616,7 @@ mod tests {
                 now: T0,
                 params: p.clone(),
                 reserve: None,
+                duty: None,
             })
             .expect("solve");
             let step = &plan.steps[0];
@@ -2719,7 +2850,11 @@ mod tests {
             "every dark hour should sleep: {actions:?}"
         );
         let first = &plan.steps[0];
-        assert!(first.ac_kwh.is_zero(), "a sleep imports nothing: {}", first.ac_kwh);
+        assert!(
+            first.ac_kwh.is_zero(),
+            "a sleep imports nothing: {}",
+            first.ac_kwh
+        );
         assert!(
             (first.battery_out_kwh.get() - 0.022).abs() < 1e-9,
             "only the pack's own draw leaves: {}",
@@ -2824,5 +2959,193 @@ mod tests {
         assert!(action_set(&standby_params()).contains(&Action::Off));
         assert_eq!(Action::Off.kind(), "off");
         assert_eq!(Action::Off.signed_kw(), 0.0);
+    }
+
+    // --- periodic full-charge duty -----------------------------------------------------
+
+    /// The duty's effective ceiling: 100 %, so the level grid reaches capacity.
+    fn duty_params() -> Params {
+        Params {
+            soc_ceiling: 1.0,
+            ..params()
+        }
+    }
+
+    fn with_duty(mut problem: Problem, budget_czk: f64) -> Problem {
+        problem.duty = Some(FullChargeDuty {
+            budget_czk: Czk::new(budget_czk),
+        });
+        problem
+    }
+
+    #[test]
+    fn a_pack_at_99_percent_is_not_topped_and_buys_the_last_percent() {
+        // The operator completes on telemetry 100 %, and 99 % is a 17–59 min absorption
+        // plateau, not an anchor. The hinge must therefore require the full pack: from
+        // 99 % the DP buys the last 0.32 kWh when the budget covers it.
+        let plan = solve(&with_duty(
+            problem(hourly(&[1.0], 0.0, 0.0), 0.99, duty_params()),
+            100.0,
+        ))
+        .expect("solve");
+        let step = &plan.steps[0];
+        assert!(
+            matches!(step.action, Action::Import { .. }),
+            "99 % must not satisfy the duty: {:?}",
+            step.action
+        );
+        assert!(
+            (step.energy_after_kwh.get() - CAPACITY).abs() < 1e-9,
+            "must land at 100 %, got {}",
+            step.energy_after_kwh
+        );
+    }
+
+    #[test]
+    fn the_hinge_buys_the_top_only_when_the_budget_covers_it() {
+        // Headroom from 80 % is 6.4 kWh; buy 10, terminal 4. Filling costs 64 CZK and adds
+        // 25.6 CZK of salvage, so the budget crosses break-even at 38.4 CZK.
+        let mut params = duty_params();
+        params.terminal = TerminalValue {
+            czk_per_kwh: CzkPerKwh::new(4.0),
+        };
+        let mut slots = hourly(&[1.0], 0.0, 0.0);
+        for slot in &mut slots {
+            slot.price_buy = CzkPerKwh::new(10.0);
+        }
+
+        let small = solve(&with_duty(
+            problem(slots.clone(), 0.80, params.clone()),
+            30.0,
+        ))
+        .expect("solve");
+        assert!(
+            matches!(small.steps[0].action, Action::Idle),
+            "a budget below the cost of the top forfeits in the table: {:?}",
+            small.steps[0].action
+        );
+        assert!((small.steps[0].energy_after_kwh.get() - 25.6).abs() < 1e-9);
+        assert!(
+            small.expected_net_czk.get().abs() < 1e-9,
+            "no cash is spent"
+        );
+
+        let big = solve(&with_duty(problem(slots, 0.80, params), 40.0)).expect("solve");
+        assert!(
+            matches!(big.steps[0].action, Action::Import { .. }),
+            "a budget above the cost pays for the top: {:?}",
+            big.steps[0].action
+        );
+        assert!(big.steps[0].energy_after_kwh.get() >= CAPACITY - 1e-9);
+    }
+
+    #[test]
+    fn once_topped_the_pack_may_sell_down_without_losing_the_hinge() {
+        // Touch full from PV in the first hour, then sell in the second. With the flag
+        // sticky this is worth the sale at 12; if the flag reset, the 100 CZK penalty would
+        // make a sale that only gains ~20 CZK look bad and the pack would hold.
+        let mut params = duty_params();
+        params.terminal = TerminalValue {
+            czk_per_kwh: CzkPerKwh::new(10.0),
+        };
+        let mut slots = hourly(&[1.0, 12.0], 0.0, 0.0);
+        slots[0].pv_kw = DcKw::new(10.0);
+        let plan = solve(&with_duty(problem(slots, 0.80, params), 100.0)).expect("solve");
+        let actions: Vec<Action> = plan.steps.iter().map(|step| step.action).collect();
+        assert!(
+            matches!(actions[0], Action::Idle),
+            "PV charges the pack for free: {actions:?}"
+        );
+        assert!(
+            matches!(actions[1], Action::Export { .. }),
+            "a topped pack sells down: {actions:?}"
+        );
+        assert!(
+            plan.steps[1].energy_after_kwh.get() < 25.6,
+            "the sale leaves the pack below the normal band: {}",
+            plan.steps[1].energy_after_kwh
+        );
+    }
+
+    #[test]
+    fn a_pv_charge_that_fills_the_pack_counts_as_topped_despite_pack_idle() {
+        // The live model subtracts the pack's own 55 W after charging, so a charge that
+        // fills the last headroom lands at capacity - 0.055 kWh. Restoring that draw is
+        // what "the charge filled the pack" means; without it a real PV top would never
+        // satisfy the hinge and the duty would never plan to sell afterwards.
+        let mut params = duty_params();
+        params.pack_idle_kw = DcKw::new(0.055);
+        params.terminal = TerminalValue {
+            czk_per_kwh: CzkPerKwh::new(10.0),
+        };
+        let mut slots = hourly(&[1.0, 12.0], 0.0, 0.0);
+        slots[0].pv_kw = DcKw::new(10.0);
+        for slot in &mut slots {
+            slot.price_buy = CzkPerKwh::new(20.0);
+        }
+        let plan = solve(&with_duty(problem(slots, 0.80, params), 100.0)).expect("solve");
+        let actions: Vec<Action> = plan.steps.iter().map(|step| step.action).collect();
+        assert!(
+            (plan.steps[0].energy_after_kwh.get() - (CAPACITY - 0.055)).abs() < 1e-9,
+            "got {}",
+            plan.steps[0].energy_after_kwh
+        );
+        assert!(
+            matches!(actions[0], Action::Idle),
+            "no paid top is needed when PV fills the pack: {actions:?}"
+        );
+        assert!(
+            matches!(actions[1], Action::Export { .. }),
+            "the pack counts as topped despite the idle draw: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn the_duty_rejects_a_bad_budget_or_a_lowered_ceiling() {
+        let slots = hourly(&[1.0], 0.0, 0.0);
+        let normal = problem(slots, 0.5, params());
+        assert!(
+            matches!(
+                build_value_table(&with_duty(normal.clone(), 100.0)),
+                Err(PlanError::InvalidParams(_))
+            ),
+            "a duty with the normal 80 % ceiling cannot reach full"
+        );
+        assert!(
+            matches!(
+                build_value_table(&with_duty(normal.clone(), -1.0)),
+                Err(PlanError::InvalidParams(_))
+            ),
+            "a negative budget is a wiring error"
+        );
+        assert!(
+            matches!(
+                build_value_table(&with_duty(normal.clone(), f64::NAN)),
+                Err(PlanError::InvalidParams(_))
+            ),
+            "a non-finite budget is a wiring error"
+        );
+
+        // A zero budget is the off switch: no hinge, and no requirement on the ceiling.
+        let plain = solve(&normal).expect("solve");
+        let zero = solve(&with_duty(normal, 0.0)).expect("solve");
+        let a: Vec<Action> = plain.steps.iter().map(|s| s.action).collect();
+        let b: Vec<Action> = zero.steps.iter().map(|s| s.action).collect();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_pack_already_at_full_starts_topped() {
+        let plan = solve(&with_duty(
+            problem(hourly(&[1.0], 0.0, 0.0), 1.0, duty_params()),
+            100.0,
+        ))
+        .expect("solve");
+        assert!(
+            matches!(plan.steps[0].action, Action::Idle),
+            "a full pack with no headroom and a low sell price holds: {:?}",
+            plan.steps[0].action
+        );
+        assert!((plan.steps[0].energy_after_kwh.get() - CAPACITY).abs() < 1e-9);
     }
 }

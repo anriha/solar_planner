@@ -268,6 +268,50 @@ pub fn render(state: &StatePayload, now: i64) -> String {
         }
     }
 
+    // --- the full-charge duty ---------------------------------------------------------
+    // Emitted only while the planner is publishing a duty status. Completion is an event,
+    // not a gauge: it shows as `solar_full_charge_age_seconds` resetting and `active`
+    // falling to 0.
+    if let Some(duty) = state.full_charge.as_ref() {
+        family(
+            &mut out,
+            "solar_full_charge_active",
+            "gauge",
+            "1 while the periodic full-charge duty is due and the ceiling is lifted to 100 %",
+            if duty.active { 1.0 } else { 0.0 },
+        );
+        family(
+            &mut out,
+            "solar_full_charge_effective_ceiling_pct",
+            "gauge",
+            "Ceiling the last solve and TOU targets used, percent",
+            duty.effective_ceiling_pct,
+        );
+        family(
+            &mut out,
+            "solar_full_charge_interval_days",
+            "gauge",
+            "Configured full-charge interval in days; 0 turns the duty off",
+            duty.interval_days,
+        );
+        family(
+            &mut out,
+            "solar_full_charge_budget_czk",
+            "gauge",
+            "Willingness to pay for one due top, CZK",
+            duty.budget_czk,
+        );
+        if let Some(at) = duty.last_full_at {
+            family(
+                &mut out,
+                "solar_full_charge_age_seconds",
+                "gauge",
+                "Seconds since the last confirmed 100 % observation",
+                (now - at) as f64,
+            );
+        }
+    }
+
     // --- quality ---------------------------------------------------------------------
     // Without these, a dead RS485 link is indistinguishable from a quiet plant.
     family(
@@ -513,6 +557,7 @@ mod tests {
                 ("pv2_power", 66.0),
             ]),
             plan: Some(plan()),
+            full_charge: None,
         }
     }
 
@@ -809,5 +854,44 @@ mod tests {
                 .expect("a sample value parses as a float");
             assert!(value.is_finite());
         }
+    }
+
+    #[test]
+    fn the_full_charge_duty_is_exported_only_when_published() {
+        let mut payload = state();
+        let text = render(&payload, NOON);
+        assert!(
+            line(&text, "solar_full_charge_active").is_none(),
+            "no status published, no duty series"
+        );
+
+        payload.full_charge = Some(crate::planner::duty::FullChargeStatus {
+            active: true,
+            effective_ceiling_pct: 100.0,
+            interval_days: 7.0,
+            budget_czk: 100.0,
+            last_full_at: Some(NOON - 3600),
+        });
+        let text = render(&payload, NOON);
+        assert_eq!(
+            line(&text, "solar_full_charge_active"),
+            Some("solar_full_charge_active 1")
+        );
+        assert_eq!(
+            line(&text, "solar_full_charge_effective_ceiling_pct"),
+            Some("solar_full_charge_effective_ceiling_pct 100")
+        );
+        assert_eq!(
+            line(&text, "solar_full_charge_interval_days"),
+            Some("solar_full_charge_interval_days 7")
+        );
+        assert_eq!(
+            line(&text, "solar_full_charge_budget_czk"),
+            Some("solar_full_charge_budget_czk 100")
+        );
+        assert_eq!(
+            line(&text, "solar_full_charge_age_seconds"),
+            Some("solar_full_charge_age_seconds 3600")
+        );
     }
 }

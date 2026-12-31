@@ -3,7 +3,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     directives::Directives,
-    planner::Plan,
+    planner::{Plan, duty::FullChargeStatus},
     protocol::{ServerMsg, StatePayload},
     telemetry::Snapshot,
 };
@@ -33,6 +33,8 @@ pub enum Update {
     Directives(Box<Directives>),
     /// The planner's latest output. `None` withdraws it (planner off, no horizon).
     Plan(Option<Plan>),
+    /// The full-charge duty's current state; `None` while the planner is off.
+    FullCharge(Option<FullChargeStatus>),
 }
 
 pub struct Subscribe {
@@ -127,9 +129,11 @@ impl Message<Update> for StateActor {
     ) -> Self::Reply {
         match msg {
             Update::Good(snap) => {
-                // The plan is a separate stream from telemetry: a poll must not wipe it.
+                // The plan and the duty status are separate streams from telemetry: a poll
+                // must not wipe them.
                 let plan = self.payload.plan.clone();
-                self.payload = StatePayload::from_snapshot(snap, plan);
+                let full_charge = self.payload.full_charge.clone();
+                self.payload = StatePayload::from_snapshot(snap, plan, full_charge);
                 self.broadcast();
             }
             Update::Down => {
@@ -151,6 +155,12 @@ impl Message<Update> for StateActor {
                 // equality check — every plan carries its own `computed_at`.
                 self.payload.plan = plan.clone();
                 self.push(ServerMsg::Plan { plan });
+            }
+            Update::FullCharge(status) => {
+                if self.payload.full_charge != status {
+                    self.payload.full_charge = status;
+                    self.broadcast();
+                }
             }
         }
     }

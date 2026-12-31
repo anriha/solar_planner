@@ -98,7 +98,33 @@ pub fn boundary(
     initial_energy_kwh: DcKwh,
     params: &Params,
 ) -> Option<Reserve> {
-    if params.reserve_headroom_kwh <= DcKwh::ZERO {
+    boundary_with(slots, now, initial_energy_kwh, params, false)
+}
+
+/// The same deadline, armed even when the configured reserve is zero.
+///
+/// Used after a full-charge duty has completed: the pack has just touched 100 %, the
+/// normal ceiling is back at its band, and the excess above that band should be sold in
+/// the best-priced MTU before the next PV window instead of sitting at full on the
+/// terminal-value economics. With `reserve_headroom_kwh == 0` the target is the normal
+/// ceiling itself; a configured reserve tightens it as usual.
+pub fn drain_boundary(
+    slots: &[Slot],
+    now: i64,
+    initial_energy_kwh: DcKwh,
+    params: &Params,
+) -> Option<Reserve> {
+    boundary_with(slots, now, initial_energy_kwh, params, true)
+}
+
+fn boundary_with(
+    slots: &[Slot],
+    now: i64,
+    initial_energy_kwh: DcKwh,
+    params: &Params,
+    force: bool,
+) -> Option<Reserve> {
+    if params.reserve_headroom_kwh <= DcKwh::ZERO && !force {
         return None;
     }
     let deadline = next_window_start(slots, now)?;
@@ -254,6 +280,25 @@ mod tests {
             (boundary.max_energy_kwh - DcKwh::new(20.6)).abs().get() < 1e-9,
             "target {} kWh",
             boundary.max_energy_kwh
+        );
+    }
+
+    #[test]
+    fn a_drain_boundary_arms_at_zero_headroom_to_the_normal_band() {
+        // After a full-charge duty completes the configured reserve may be zero, and the
+        // excess above the normal band still has to be sold before the next PV window.
+        let slots = day(MIDNIGHT, 10.0);
+        assert!(
+            boundary(&slots, MIDNIGHT, DcKwh::new(25.6), &params(0.0)).is_none(),
+            "the ordinary reserve stays off at zero headroom"
+        );
+        let drain = drain_boundary(&slots, MIDNIGHT, DcKwh::new(25.6), &params(0.0))
+            .expect("the drain boundary arms regardless of headroom");
+        assert_eq!(drain.deadline, MIDNIGHT + 9 * 3600);
+        assert!(
+            (drain.max_energy_kwh - DcKwh::new(25.6)).abs().get() < 1e-9,
+            "the drain returns the pack to the normal 80 % band, got {}",
+            drain.max_energy_kwh
         );
     }
 

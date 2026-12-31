@@ -3,7 +3,12 @@ use std::collections::BTreeMap;
 use kameo::Reply;
 use serde::{Deserialize, Serialize};
 
-use crate::{decode::Value, directives::Directives, planner::Plan, telemetry::Snapshot};
+use crate::{
+    decode::Value,
+    directives::Directives,
+    planner::{Plan, duty::FullChargeStatus},
+    telemetry::Snapshot,
+};
 
 #[derive(Debug, Clone, Default, Reply, Serialize)]
 pub struct StatePayload {
@@ -15,15 +20,24 @@ pub struct StatePayload {
     /// get it as a separate `ServerMsg::Plan` frame, so the 5 s poll stays small.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<Plan>,
+    /// The periodic full-charge duty's state: due, effective ceiling, last observed full.
+    /// Small and slow-changing, so it rides the state frame and `Hello`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_charge: Option<FullChargeStatus>,
 }
 
 impl StatePayload {
-    pub fn from_snapshot(snap: Snapshot, plan: Option<Plan>) -> Self {
+    pub fn from_snapshot(
+        snap: Snapshot,
+        plan: Option<Plan>,
+        full_charge: Option<FullChargeStatus>,
+    ) -> Self {
         Self {
             ts: snap.ts,
             link_ok: true,
             values: snap.values,
             plan,
+            full_charge,
         }
     }
 }
@@ -46,6 +60,8 @@ pub enum ServerMsg {
         link_ok: bool,
         values: BTreeMap<String, Value>,
         directives: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        full_charge: Option<FullChargeStatus>,
     },
     /// The plan, pushed when the planner publishes one and re-sent to a subscriber that
     /// catches up after lagging. `None` withdraws it (planner off, or no horizon yet).
@@ -82,6 +98,7 @@ impl ServerMsg {
             link_ok: payload.link_ok,
             values: payload.values.clone(),
             directives: directives.wire_json(),
+            full_charge: payload.full_charge.clone(),
         }
     }
 

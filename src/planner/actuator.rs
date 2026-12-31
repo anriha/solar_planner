@@ -244,6 +244,24 @@ pub fn desired_vetoed(plan: &Plan, now: i64, params: &ActuatorParams) -> Desired
     desired_from_segments(&segments, now, params)
 }
 
+/// The current MTU as an ordinary hold whatever the plan asked for, later segments left
+/// alone.
+///
+/// Used while the full-charge duty is active and the pack has not yet reported full: a
+/// planned sale would drain it away from the anchor, so the current run becomes a hold at
+/// the raised ceiling. `zero_export_load` with `solar_sell` on charges the pack from PV and
+/// exports only the surplus; the following schedule stays inert for the pack because the
+/// written work mode is the hold's.
+pub fn desired_held(plan: &Plan, now: i64, params: &ActuatorParams) -> Desired {
+    let zone = prague().expect("the Prague zone is compiled in");
+    let day_end = next_midnight(now, &zone);
+    let mut segments = segments(&plan.steps, now, day_end);
+    if let Some(first) = segments.first_mut() {
+        first.kind = Kind::Hold;
+    }
+    desired_from_segments(&segments, now, params)
+}
+
 /// The [`Desired`] for a segment list the caller has already decided on: no wake lead, no
 /// sleep trim and no switch check. `segments[0]` is the MTU the clock is inside.
 fn desired_from_segments(segments: &[Segment], now: i64, params: &ActuatorParams) -> Desired {
@@ -438,8 +456,12 @@ fn on_grid(start: &str) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kind {
-    Sell { kw: f64 },
-    Buy { kw: f64 },
+    Sell {
+        kw: f64,
+    },
+    Buy {
+        kw: f64,
+    },
     Hold,
     /// The inverter is switched off: a hold's slot settings with the switch at zero.
     Off,
@@ -898,11 +920,17 @@ mod tests {
         let desired = spill_desired(T0, &params());
         assert_eq!(desired.blocks.len(), SLOTS);
         for block in &desired.blocks {
-            assert_eq!(block.soc, 80, "every slot at the ceiling, no lower lookahead");
+            assert_eq!(
+                block.soc, 80,
+                "every slot at the ceiling, no lower lookahead"
+            );
             assert_eq!(block.power_w, 0, "no discharge: the pack holds");
             assert_eq!(block.charge, Charge::Off);
         }
-        assert!(desired.sell_from_pack, "spill runs selling_first to export PV");
+        assert!(
+            desired.sell_from_pack,
+            "spill runs selling_first to export PV"
+        );
         assert!(desired.sell_surplus);
         assert_eq!(desired.max_sell_w, 12000);
         assert!(!desired.grid_charge);
@@ -915,10 +943,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} missing"))
         };
         assert_eq!(
-            targets.last().unwrap().name, "work_mode",
+            targets.last().unwrap().name,
+            "work_mode",
             "selling_first is armed only after every slot is in place"
         );
-        assert_eq!(targets.last().unwrap().expect, Value::Text("selling_first".into()));
+        assert_eq!(
+            targets.last().unwrap().expect,
+            Value::Text("selling_first".into())
+        );
         assert!(index("tou_power_1") < index("tou_soc_1"));
         for n in 1..=SLOTS {
             let target = targets
@@ -1294,7 +1326,10 @@ mod tests {
         assert!(desired.sleep);
         assert!(!desired.sell_from_pack);
         assert!(!desired.sell_surplus);
-        assert_eq!(desired.max_sell_w, 0, "a sleep has no export cap to live with");
+        assert_eq!(
+            desired.max_sell_w, 0,
+            "a sleep has no export cap to live with"
+        );
         assert_eq!(desired.blocks[0].soc, 80);
         assert_eq!(desired.blocks[0].power_w, 0);
         assert_eq!(desired.blocks[0].charge, Charge::Off);
@@ -1305,14 +1340,10 @@ mod tests {
         assert_eq!(last.write, serde_json::json!(false));
         // The mode is disarmed before the switch, so the plant goes dark already safe.
         assert_eq!(targets[0].name, "work_mode");
-        assert_eq!(
-            targets[0].expect,
-            Value::Text("zero_export_load".into())
-        );
+        assert_eq!(targets[0].expect, Value::Text("zero_export_load".into()));
         assert!(
-            !targets
-                .iter()
-                .any(|target| target.name == "inverter_onoff" && target.write != serde_json::json!(false)),
+            !targets.iter().any(|target| target.name == "inverter_onoff"
+                && target.write != serde_json::json!(false)),
             "exactly one switch target, and it is off"
         );
     }
@@ -1328,7 +1359,10 @@ mod tests {
             desired.max_sell_w, 12_000,
             "the export cap is the interface rating, not zero"
         );
-        assert!(!desired.sell_from_pack, "a hold never arms the pack's export");
+        assert!(
+            !desired.sell_from_pack,
+            "a hold never arms the pack's export"
+        );
         assert_eq!(desired.blocks[0].soc, 80, "the hold targets the ceiling");
         assert_eq!(desired.blocks[0].power_w, 0);
         assert_eq!(desired.blocks[0].charge, Charge::Off);
@@ -1403,7 +1437,8 @@ mod tests {
         assert!(
             !targets(&desired)
                 .iter()
-                .any(|target| target.name == "inverter_onoff" && target.write == serde_json::json!(false)),
+                .any(|target| target.name == "inverter_onoff"
+                    && target.write == serde_json::json!(false)),
             "the switch is never told to go dark"
         );
     }
@@ -1413,12 +1448,7 @@ mod tests {
         let desired = desired(
             &plan_at(
                 T0,
-                vec![
-                    Action::Off,
-                    Action::Off,
-                    Action::Off,
-                    Action::Idle,
-                ],
+                vec![Action::Off, Action::Off, Action::Off, Action::Idle],
             ),
             T0,
             &params(),
@@ -1452,7 +1482,10 @@ mod tests {
         // is already inside, or the plant would wake every tick.
         let plan = plan_at(T0, vec![Action::Off, Action::Off, Action::Idle]);
         let desired = desired_with(&plan, T0 + 900, &params(), true);
-        assert!(desired.sleep, "the remaining quarter hour is not a reason to wake");
+        assert!(
+            desired.sleep,
+            "the remaining quarter hour is not a reason to wake"
+        );
     }
 
     #[test]

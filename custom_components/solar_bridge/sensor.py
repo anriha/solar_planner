@@ -34,7 +34,12 @@ async def async_setup_entry(
         SolarBridgeSensor(data.coordinator, control, data.serial)
         for control in data.meta.get("controls", [])
     )
-    async_add_entities([PlanNetSensor(data.coordinator, data.serial)])
+    async_add_entities(
+        [
+            PlanNetSensor(data.coordinator, data.serial),
+            FullChargeSensor(data.coordinator, data.serial),
+        ]
+    )
 
 
 class SolarBridgeSensor(CoordinatorEntity[DataUpdateCoordinator[Any]], SensorEntity):
@@ -148,6 +153,59 @@ class PlanNetSensor(CoordinatorEntity[DataUpdateCoordinator[Any]], SensorEntity)
                 "net_czk": round(upcoming_run.net_czk, 2),
             }
         return attributes
+
+
+class FullChargeSensor(CoordinatorEntity[DataUpdateCoordinator[Any]], SensorEntity):
+    """The periodic full-charge duty: due, waiting, or off.
+
+    The bridge lifts its effective ceiling to 100 % while the duty is due and holds a
+    planned sale until the pack reports 100 %. The attributes carry when the last
+    confirmed 100 % was observed, which is the BMS re-anchor the duty exists for.
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "Full charge"
+    _attr_icon = "mdi:battery-charging-100"
+
+    def __init__(self, coordinator: DataUpdateCoordinator[Any], serial: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{serial}_full_charge"
+        self._attr_device_info = planner_device(serial)
+
+    @property
+    def _duty(self) -> dict[str, Any] | None:
+        if not self.coordinator.last_update_success:
+            return None
+        data = self.coordinator.data
+        return data.full_charge if data is not None else None
+
+    @property
+    def available(self) -> bool:
+        return self._duty is not None
+
+    @property
+    def native_value(self) -> str | None:
+        duty = self._duty
+        if not duty:
+            return None
+        if duty.get("active"):
+            return "due"
+        if not duty.get("interval_days"):
+            return "off"
+        return "waiting"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        duty = self._duty
+        if not duty:
+            return None
+        return {
+            "last_full_at": _moment(duty.get("last_full_at")),
+            "effective_ceiling_pct": duty.get("effective_ceiling_pct"),
+            "interval_days": duty.get("interval_days"),
+            "budget_czk": duty.get("budget_czk"),
+            "active": duty.get("active"),
+        }
 
 
 def _moment(timestamp: Any):

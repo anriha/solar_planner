@@ -18,24 +18,27 @@ use kameo::actor::ActorRef;
 use kameo::message::Message;
 use kameo::prelude::Context;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::bus::{BusActor, WriteRegister};
 use crate::decode::Value;
 use crate::directives::{Directives, DirectivesActor, GetCurrent, PathCurve};
 use crate::planner::actuator::{self, ActuatorParams};
+use crate::planner::duty::{self, FULL_SOC_PCT, FullChargeState, FullChargeStatus};
 use crate::planner::forecast::PvSource;
 use crate::planner::governor::{self, GovernorParams};
 use crate::planner::horizon::{HorizonActor, HorizonError, HorizonParams};
 use crate::planner::price::PriceSource;
 use crate::planner::reserve;
 use crate::planner::{
-    Action, BOOTSTRAP_TERMINAL_CZK_PER_KWH, CAPACITY_KWH, EfficiencyCurve, Params, Plan, PlanError,
-    Problem, TerminalValue, solve,
+    Action, BOOTSTRAP_TERMINAL_CZK_PER_KWH, CAPACITY_KWH, EfficiencyCurve, FullChargeDuty, Params,
+    Plan, PlanError, Problem, TerminalValue, solve,
 };
+use crate::protocol::StatePayload;
 use crate::state::{GetState, StateActor, Update};
 use crate::telemetry::{ExtractError, PlanningSignals};
-use crate::units::{AcKw, CzkPerKwh, DcKw, DcKwh, Quantity};
+use crate::units::{AcKw, Czk, CzkPerKwh, DcKw, DcKwh, Quantity};
 
 /// Reg 128's 185 A at the same ~51.2 V; the grid charger is below the pack's own limit.
 /// The pack's two rates are **policy** now (`Directives::battery_discharge_kw` /
@@ -68,6 +71,24 @@ pub const PLANNER_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 /// wrong, and the inverter is put in the safe state instead of following a stale schedule.
 pub const DISARM_AFTER_SECS: i64 = 600;
 
+/// How long a 100 % observation must hold before the duty records the anchor.
+///
+/// The SOC register has glitched (0 mid-plateau on 2026-11-08) and the BMS revises its
+/// count at the voltage floor (11 -> 3 -> 0 in 20 s on 2026-12-30). Every recorded genuine
+/// arrival at 100 % was held for minutes with the charge tapered, so two cycles at 100
+/// (one minute apart) with tapered power is the cheapest safe confirmation.
+pub const FULL_CHARGE_CONFIRM_SECS: i64 = 60;
+
+/// Pack power above which charging counts as tapered, W. Pack power is negative while
+/// charging; at a real top it collapses from kilowatts to tens of watts (2026-11-15:
+/// -1902 W on the first 100 % sample, then -4 to -35 W).
+const CHARGE_TAPER_W: f64 = -200.0;
+
+/// How long after a confirmed full pack the duty's excess-drain boundary stays armed.
+/// The next PV window is at most ~24 h away; a 36 h window covers a forecast gap without
+/// keeping forced sales alive for days.
+const DRAIN_RECENT_FULL_SECS: i64 = 36 * 3600;
+
 #[derive(Debug, Error)]
 pub enum PlannerError {
     #[error("the planner is disabled by directives")]
@@ -96,7 +117,11 @@ pub enum PlannerError {
 /// measurement corrected from HA is what the next solve prices — no rebuild, no restart.
 /// The two pack rates are policy too: the plan is bounded by what the operator says the
 /// battery may move, which is how a pack-protecting `battery_discharge_kw` reaches the DP.
-pub fn device_params(directives: &Directives, terminal: TerminalValue) -> Params {
+pub fn device_params(
+    directives: &Directives,
+    terminal: TerminalValue,
+    soc_ceiling_pct: f64,
+) -> Params {
     Params {
         capacity_kwh: DcKwh::new(CAPACITY_KWH),
         max_power_kw: AcKw::new(directives.max_power_kw),
@@ -113,7 +138,7 @@ pub fn device_params(directives: &Directives, terminal: TerminalValue) -> Params
         battery_to_grid: curve(&directives.battery_to_grid),
         grid_to_battery: curve(&directives.grid_to_battery),
         soc_floor: directives.soc_floor.get() / 100.0,
-        soc_ceiling: directives.soc_ceiling.get() / 100.0,
+        soc_ceiling: soc_ceiling_pct / 100.0,
         energy_step_kwh: DcKwh::new(directives.energy_step_kwh),
         action_step_kw: AcKw::new(directives.action_step_kw),
         reserve_headroom_kwh: DcKwh::new(directives.reserve_headroom_kwh),
@@ -141,10 +166,10 @@ pub fn bootstrap_terminal() -> TerminalValue {
 
 /// The actuator's slice of policy: the SOC band it may write into the TOU targets, the pack
 /// charge rate its current register may not exceed, and the sleep trim.
-pub fn actuator_params(directives: &Directives) -> ActuatorParams {
+pub fn actuator_params(directives: &Directives, soc_ceiling_pct: f64) -> ActuatorParams {
     ActuatorParams {
         soc_floor_pct: directives.soc_floor.get(),
-        soc_ceiling_pct: directives.soc_ceiling.get(),
+        soc_ceiling_pct,
         battery_charge_kw: directives.battery_charge_kw,
         min_off_min: directives.standby_min_off_min,
         wake_lead_s: directives.standby_wake_lead_s,
@@ -156,9 +181,10 @@ pub fn actuator_params(directives: &Directives) -> ActuatorParams {
 /// The headroom reserve is not here. It is a deadline in the DP (`params::reserve_headroom_kwh`
 /// plus [`crate::planner::reserve::boundary`]), because opening headroom is a sale the solver
 /// schedules against prices and a per-tick rule cannot.
-pub fn governor_params(directives: &Directives) -> GovernorParams {
+pub fn governor_params(soc_ceiling_pct: f64, spill_enabled: bool) -> GovernorParams {
     GovernorParams {
-        soc_ceiling_pct: directives.soc_ceiling.get(),
+        soc_ceiling_pct,
+        spill_enabled,
     }
 }
 
@@ -203,6 +229,14 @@ fn measured_pv_w(observed: &BTreeMap<String, Value>) -> f64 {
         .sum()
 }
 
+/// A decoded numeric value, or `None` when the register is absent or not a number.
+fn number(values: &BTreeMap<String, Value>, name: &str) -> Option<f64> {
+    match values.get(name) {
+        Some(Value::Number(value)) => Some(*value),
+        _ => None,
+    }
+}
+
 /// What one tick decided to write, plus why a planned sleep was overridden.
 struct TickCommand {
     desired: actuator::Desired,
@@ -211,6 +245,17 @@ struct TickCommand {
     /// lasts until the next refresh (up to `FORECAST_TTL`), and a line per tick would bury
     /// every other message the planner writes.
     pv_veto_w: Option<f64>,
+    /// True when the full-charge duty turned a planned sale from the pack into a hold.
+    duty_held_sale: bool,
+}
+
+/// The effective ceiling for one cycle and whether the full-charge duty is active.
+/// Computed once in [`PlannerActor::cycle`] so the solve, the TOU targets and the
+/// governor all agree on the same band.
+#[derive(Debug, Clone, Copy)]
+struct CycleCeiling {
+    pct: f64,
+    duty_active: bool,
 }
 
 /// The registers this tick wants, given the plan and the measured state.
@@ -230,15 +275,20 @@ struct TickCommand {
 ///
 /// Both overrides leave the published plan as the solved intent: what the plant does is the
 /// override, and the gap between the two is a plan-vs-actual deviation for the ledger.
+///
+/// 3. **The full-charge duty** (while active, i.e. the pack has not yet reported full) holds
+///    a planned sale from the pack: the plant must reach BMS-full before it sells down
+///    again. The governor's spill is already off through the policy argument.
 fn tick_command(
     plan: &Plan,
     observed: &BTreeMap<String, Value>,
     directives: &Directives,
     now: i64,
     soc_pct: f64,
+    ceiling: CycleCeiling,
 ) -> TickCommand {
-    let params = actuator_params(directives);
-    let ceiling_policy = governor_params(directives);
+    let params = actuator_params(directives, ceiling.pct);
+    let ceiling_policy = governor_params(ceiling.pct, !ceiling.duty_active);
     let plan_leaves_ceiling = match plan.steps.first().map(|step| step.action) {
         Some(Action::Export { kw }) => kw.get() > 0.0,
         Some(Action::Off) => true,
@@ -266,7 +316,15 @@ fn tick_command(
             desired = actuator::spill_desired(now, &params);
         }
     }
-    TickCommand { desired, pv_veto_w }
+    let duty_held_sale = ceiling.duty_active && desired.sell_from_pack;
+    if duty_held_sale {
+        desired = actuator::desired_held(plan, now, &params);
+    }
+    TickCommand {
+        desired,
+        pv_veto_w,
+        duty_held_sale,
+    }
 }
 
 /// One planning cycle.
@@ -292,6 +350,17 @@ pub struct PlannerActor<P: PriceSource, F: PvSource> {
     /// True while the previous tick overrode a planned sleep on measured PV. Transition-only
     /// logging, for the same reason the reserve uses one.
     pv_veto: bool,
+    /// Where `last_full_at` is persisted; beside the directives file.
+    full_charge_path: PathBuf,
+    full_charge: FullChargeState,
+    /// First fresh snapshot timestamp of the current unbroken run at 100 %, if any.
+    full_since: Option<i64>,
+    /// Whether `last_full_at` has already been written for this full run.
+    full_latched: bool,
+    /// Previous cycle's duty state, for transition-only logging.
+    duty_active: bool,
+    /// Previous tick held a planned sale for the duty, for transition-only logging.
+    duty_held: bool,
 }
 
 impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
@@ -300,7 +369,21 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
         state: ActorRef<StateActor>,
         directives: ActorRef<DirectivesActor>,
         bus: Option<ActorRef<BusActor>>,
+        full_charge_path: PathBuf,
     ) -> Self {
+        // The state file is a fact cache, not policy: a corrupt or unreadable record must
+        // not crash-loop the bridge and take telemetry down with it. Treating the pack as
+        // never topped can only cause one earlier top, bounded by the duty budget.
+        let full_charge = match FullChargeState::load(&full_charge_path) {
+            Ok(Some(state)) => state,
+            Ok(None) => FullChargeState::default(),
+            Err(error) => {
+                eprintln!(
+                    "[planner] full-charge state unreadable ({error}); treating the pack as never topped"
+                );
+                FullChargeState::default()
+            }
+        };
         Self {
             horizon,
             state,
@@ -310,6 +393,66 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
             armed: false,
             reserve_armed: false,
             pv_veto: false,
+            full_charge_path,
+            full_charge,
+            full_since: None,
+            full_latched: false,
+            duty_active: false,
+            duty_held: false,
+        }
+    }
+
+    /// Observe the pack's full state from fresh telemetry and record the anchor.
+    ///
+    /// Returns true when this cycle wrote `last_full_at`. Completion is deliberately
+    /// stricter than the DP's planning flag: both SOC registers must read 100 %, the
+    /// observation must hold across at least [`FULL_CHARGE_CONFIRM_SECS`], and the charge
+    /// must have tapered. A stale link never counts.
+    fn observe_full(&mut self, payload: &StatePayload, now: i64, interval_days: f64) -> bool {
+        let full = payload.link_ok
+            && number(&payload.values, "battery_soc").is_some_and(|v| v >= FULL_SOC_PCT)
+            && number(&payload.values, "bms_soc").is_some_and(|v| v >= FULL_SOC_PCT);
+        if !full {
+            self.full_since = None;
+            self.full_latched = false;
+            return false;
+        }
+
+        let since = *self.full_since.get_or_insert(payload.ts as i64);
+        if self.full_latched {
+            // The pack stayed at full long enough for the interval to elapse again: the
+            // anchor is still current, so refresh it rather than firing a redundant top.
+            if duty::due(interval_days, self.full_charge.last_full_at, now) {
+                self.full_charge.last_full_at = Some(now);
+                return self.persist_full_at("pack still full; duty refreshed");
+            }
+            return false;
+        }
+        if now.saturating_sub(since) < FULL_CHARGE_CONFIRM_SECS {
+            return false;
+        }
+        let tapered = number(&payload.values, "battery_power").is_some_and(|w| w > CHARGE_TAPER_W);
+        if !tapered {
+            return false;
+        }
+        self.full_charge.last_full_at = Some(since);
+        self.full_latched = true;
+        self.persist_full_at("pack full confirmed")
+    }
+
+    fn persist_full_at(&self, why: &str) -> bool {
+        match self.full_charge.save(&self.full_charge_path) {
+            Ok(()) => {
+                eprintln!(
+                    "[planner] {why}: last_full_at={}",
+                    self.full_charge.last_full_at.unwrap_or_default()
+                );
+                true
+            }
+            Err(error) => {
+                eprintln!("[planner] could not persist full_charge.json: {error}");
+                false
+            }
         }
     }
 
@@ -391,8 +534,9 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
         directives: &Directives,
         now: i64,
         soc_pct: f64,
+        ceiling: CycleCeiling,
     ) -> bool {
-        let command = tick_command(plan, observed, directives, now, soc_pct);
+        let command = tick_command(plan, observed, directives, now, soc_pct, ceiling);
         if let Some(pv_w) = command.pv_veto_w
             && !self.pv_veto
         {
@@ -404,6 +548,12 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
             eprintln!("[planner] measured PV {pv_w:.0} W while the plan sleeps; running {what}");
         }
         self.pv_veto = command.pv_veto_w.is_some();
+        if command.duty_held_sale && !self.duty_held {
+            eprintln!(
+                "[planner] duty active: planned sale from the pack held until it reaches 100 %"
+            );
+        }
+        self.duty_held = command.duty_held_sale;
         let desired = command.desired;
         if desired.charge_current_limited {
             eprintln!(
@@ -483,7 +633,12 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
                 self.disarm(&payload.values).await;
             }
             self.armed = false;
+            self.duty_active = false;
+            self.duty_held = false;
+            self.full_since = None;
+            self.full_latched = false;
             let _ = self.state.tell(Update::Plan(None)).send().await;
+            let _ = self.state.tell(Update::FullCharge(None)).send().await;
             return Err(PlannerError::Disabled);
         }
 
@@ -494,9 +649,60 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
                 self.disarm(&payload.values).await;
             }
             self.armed = false;
+            self.duty_active = false;
+            self.duty_held = false;
+            self.full_since = None;
+            self.full_latched = false;
             let _ = self.state.tell(Update::Plan(None)).send().await;
+            let _ = self.state.tell(Update::FullCharge(None)).send().await;
             return Err(PlannerError::Disarmed);
         }
+
+        // The duty's bookkeeping comes before the horizon: a fresh 100 % observation must
+        // record the anchor even if the price feed or a solve is about to fail.
+        let latched = self.observe_full(&payload, now, directives.full_charge_interval_days);
+        let duty_active = duty::due(
+            directives.full_charge_interval_days,
+            self.full_charge.last_full_at,
+            now,
+        );
+        let ceiling_pct = if duty_active {
+            FULL_SOC_PCT
+        } else {
+            directives.soc_ceiling.get()
+        };
+        let ceiling = CycleCeiling {
+            pct: ceiling_pct,
+            duty_active,
+        };
+        if duty_active != self.duty_active {
+            let last = self
+                .full_charge
+                .last_full_at
+                .map_or_else(|| "never".to_string(), |at| at.to_string());
+            if duty_active {
+                eprintln!(
+                    "[planner] full-charge duty due (last full: {last}); effective ceiling {ceiling_pct:.0} %, budget {:.0} CZK",
+                    directives.full_charge_budget_czk
+                );
+            } else if !latched {
+                eprintln!(
+                    "[planner] full-charge duty idle (last full: {last}); effective ceiling {ceiling_pct:.1} %"
+                );
+            }
+            self.duty_active = duty_active;
+        }
+        let _ = self
+            .state
+            .tell(Update::FullCharge(Some(FullChargeStatus {
+                active: duty_active,
+                effective_ceiling_pct: ceiling_pct,
+                interval_days: directives.full_charge_interval_days,
+                budget_czk: directives.full_charge_budget_czk,
+                last_full_at: self.full_charge.last_full_at,
+            })))
+            .send()
+            .await;
 
         // Directives are live: the horizon takes the policy half on every cycle.
         self.horizon.set_params(horizon_params(&directives));
@@ -520,42 +726,86 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
 
         let signals = PlanningSignals::extract_values(&payload.values)?;
 
-        let params = device_params(
-            &directives,
-            self.horizon.terminal().unwrap_or_else(bootstrap_terminal),
-        );
+        let terminal = self.horizon.terminal().unwrap_or_else(bootstrap_terminal);
+        // The reserve target is the **normal** band; the effective ceiling is the duty's
+        // 100 % lift on top of it. Computing the boundary from the lifted params would
+        // target `32 - reserve` instead of `25.6 - reserve` and lose the normal band.
+        let normal_params = device_params(&directives, terminal, directives.soc_ceiling.get());
         // The headroom deadline comes from the forecast's own timing, so it is computed here
         // rather than in the solver: the solver gets one instant and one energy bound.
-        let initial_energy_kwh = params.capacity_kwh * signals.soc_fraction();
-        let reserve = reserve::boundary(&slots, now, initial_energy_kwh, &params);
-        if reserve.is_some() != self.reserve_armed && !params.reserve_headroom_kwh.is_zero() {
-            match &reserve {
-                Some(boundary) => {
-                    let zone =
-                        crate::planner::price::prague().expect("the Prague zone is compiled in");
-                    let by = jiff::Timestamp::from_second(boundary.deadline)
-                        .expect("planner timestamps are in range")
-                        .to_zoned(zone);
-                    eprintln!(
-                        "[planner] reserve armed: {:.1} kWh or less by {:02}:{:02} ({:.1} kWh of headroom)",
-                        boundary.max_energy_kwh,
-                        by.hour(),
-                        by.minute(),
-                        params.reserve_headroom_kwh
-                    )
+        let initial_energy_kwh = normal_params.capacity_kwh * signals.soc_fraction();
+        let normal_ceiling_kwh = normal_params.capacity_kwh * normal_params.soc_ceiling;
+        let configured = reserve::boundary(&slots, now, initial_energy_kwh, &normal_params);
+        // After a confirmed full pack, drain the excess above the normal band before the
+        // next PV window even when the operator's reserve headroom is zero: otherwise the
+        // pack sits at 100 % until a price spike exceeds stored value. While the duty is
+        // active the reserve is paused — the top outranks opening headroom, and the sell
+        // hold would veto a reserve sale anyway.
+        let recent_full = self
+            .full_charge
+            .last_full_at
+            .is_some_and(|at| now.saturating_sub(at) <= DRAIN_RECENT_FULL_SECS);
+        let drain = if !duty_active
+            && recent_full
+            && initial_energy_kwh > normal_ceiling_kwh + DcKwh::new(1e-9)
+        {
+            reserve::drain_boundary(&slots, now, initial_energy_kwh, &normal_params)
+        } else {
+            None
+        };
+        let reserve = if duty_active {
+            None
+        } else {
+            configured.or(drain)
+        };
+        let drain_forced = !duty_active && drain.is_some();
+        if !duty_active && reserve.is_some() != self.reserve_armed {
+            let forced = drain_forced && normal_params.reserve_headroom_kwh.is_zero();
+            if !normal_params.reserve_headroom_kwh.is_zero() || forced {
+                match &reserve {
+                    Some(boundary) => {
+                        let zone = crate::planner::price::prague()
+                            .expect("the Prague zone is compiled in");
+                        let by = jiff::Timestamp::from_second(boundary.deadline)
+                            .expect("planner timestamps are in range")
+                            .to_zoned(zone);
+                        if forced {
+                            eprintln!(
+                                "[planner] full-charge drain armed: {:.1} kWh or less by {:02}:{:02} (back to the {:.1} % band)",
+                                boundary.max_energy_kwh,
+                                by.hour(),
+                                by.minute(),
+                                directives.soc_ceiling.get()
+                            )
+                        } else {
+                            eprintln!(
+                                "[planner] reserve armed: {:.1} kWh or less by {:02}:{:02} ({:.1} kWh of headroom)",
+                                boundary.max_energy_kwh,
+                                by.hour(),
+                                by.minute(),
+                                normal_params.reserve_headroom_kwh
+                            )
+                        }
+                    }
+                    None => eprintln!(
+                        "[planner] reserve configured but no unopened PV window inside the horizon; not armed"
+                    ),
                 }
-                None => eprintln!(
-                    "[planner] reserve configured but no unopened PV window inside the horizon; not armed"
-                ),
             }
             self.reserve_armed = reserve.is_some();
+        } else if duty_active {
+            self.reserve_armed = false;
         }
+        let params = device_params(&directives, terminal, ceiling_pct);
         let problem = Problem {
             slots,
             initial_energy_kwh,
             now,
             params,
             reserve,
+            duty: duty_active.then_some(FullChargeDuty {
+                budget_czk: Czk::new(directives.full_charge_budget_czk),
+            }),
         };
         let plan = solve(&problem)?;
 
@@ -578,6 +828,7 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
                     &directives,
                     now,
                     signals.soc_fraction() * 100.0,
+                    ceiling,
                 )
                 .await;
         } else {
@@ -716,6 +967,10 @@ mod tests {
             &Directives::default(),
             T0,
             50.0,
+            CycleCeiling {
+                pct: 80.0,
+                duty_active: false,
+            },
         );
         assert_eq!(command.pv_veto_w, Some(320.0));
         assert!(!command.desired.sleep, "the unit stays awake");
@@ -724,7 +979,10 @@ mod tests {
             command.desired.max_sell_w, 12_000,
             "the export cap is the interface rating, not zero"
         );
-        assert!(!command.desired.sell_from_pack, "a hold never sells the pack");
+        assert!(
+            !command.desired.sell_from_pack,
+            "a hold never sells the pack"
+        );
     }
 
     #[test]
@@ -737,6 +995,10 @@ mod tests {
             &Directives::default(),
             T0,
             85.0,
+            CycleCeiling {
+                pct: 80.0,
+                duty_active: false,
+            },
         );
         assert_eq!(command.pv_veto_w, Some(320.0));
         assert!(command.desired.sell_from_pack, "the spill is selling_first");
@@ -761,6 +1023,10 @@ mod tests {
             &Directives::default(),
             T0,
             50.0,
+            CycleCeiling {
+                pct: 80.0,
+                duty_active: false,
+            },
         );
         assert_eq!(dark.pv_veto_w, None);
         assert!(dark.desired.sleep);
@@ -772,6 +1038,10 @@ mod tests {
             &Directives::default(),
             T0,
             50.0,
+            CycleCeiling {
+                pct: 80.0,
+                duty_active: false,
+            },
         );
         assert_eq!(awake.pv_veto_w, None);
         assert!(!awake.desired.sleep);
@@ -788,10 +1058,150 @@ mod tests {
             soc_ceiling: Percent::try_from(79.6).expect("in range"),
             ..Directives::default()
         };
-        let params = device_params(&directives, bootstrap_terminal());
-        let hold = actuator::desired(&plan(vec![Action::Idle]), T0, &actuator_params(&directives));
+        let params = device_params(
+            &directives,
+            bootstrap_terminal(),
+            directives.soc_ceiling.get(),
+        );
+        let hold = actuator::desired(
+            &plan(vec![Action::Idle]),
+            T0,
+            &actuator_params(&directives, directives.soc_ceiling.get()),
+        );
         let written = f64::from(hold.blocks[0].soc) / 100.0;
         assert_eq!(written, (params.soc_ceiling * 100.0).round() / 100.0);
         assert_eq!(written, 0.8, "79.6 % is written as the whole percent 80");
+    }
+
+    // --- the duty's actuator overrides ------------------------------------------------
+
+    #[test]
+    fn a_duty_hold_keeps_charging_to_100_instead_of_spilling() {
+        // At 99 % measured with the lifted ceiling, the normal governor would spill at
+        // 99.5 and convert the hold to a mode where the pack never charges. While the
+        // duty is active it must follow the hold at target 100.
+        let command = tick_command(
+            &plan(vec![Action::Idle]),
+            &observed(0.0),
+            &Directives::default(),
+            T0,
+            99.0,
+            CycleCeiling {
+                pct: 100.0,
+                duty_active: true,
+            },
+        );
+        assert!(!command.desired.sell_from_pack);
+        assert!(
+            command.desired.sell_surplus,
+            "the PV surplus may still leave"
+        );
+        assert!(
+            command
+                .desired
+                .blocks
+                .iter()
+                .all(|block| block.soc == 100 && block.power_w == 0),
+            "every slot at 100 % with a 0 W cap: {:?}",
+            command.desired.blocks
+        );
+    }
+
+    #[test]
+    fn a_duty_planned_sale_is_held_until_the_pack_reaches_100() {
+        let command = tick_command(
+            &plan(vec![Action::Export {
+                kw: AcKw::new(10.8),
+            }]),
+            &observed(0.0),
+            &Directives::default(),
+            T0,
+            99.0,
+            CycleCeiling {
+                pct: 100.0,
+                duty_active: true,
+            },
+        );
+        assert!(command.duty_held_sale);
+        assert!(
+            !command.desired.sell_from_pack,
+            "a sale would drain the pack away from the anchor"
+        );
+        assert!(command.desired.sell_surplus);
+        assert!(
+            command
+                .desired
+                .blocks
+                .iter()
+                .all(|block| block.soc == 100 && block.power_w == 0),
+            "{:?}",
+            command.desired.blocks
+        );
+    }
+
+    #[test]
+    fn a_duty_buy_grid_charges_to_100() {
+        let command = tick_command(
+            &plan(vec![Action::Import { kw: AcKw::new(6.0) }]),
+            &observed(0.0),
+            &Directives::default(),
+            T0,
+            50.0,
+            CycleCeiling {
+                pct: 100.0,
+                duty_active: true,
+            },
+        );
+        assert!(command.desired.grid_charge);
+        assert!(!command.desired.sell_from_pack);
+        assert!(
+            command.desired.blocks.iter().all(|block| block.soc == 100),
+            "{:?}",
+            command.desired.blocks
+        );
+    }
+
+    #[test]
+    fn a_duty_sleep_is_still_vetoed_by_measured_pv_and_otherwise_honoured() {
+        let morning = tick_command(
+            &plan(vec![Action::Off]),
+            &observed(320.0),
+            &Directives::default(),
+            T0,
+            99.0,
+            CycleCeiling {
+                pct: 100.0,
+                duty_active: true,
+            },
+        );
+        assert!(
+            !morning.desired.sleep,
+            "PV seen while the plan sleeps wakes it"
+        );
+        assert!(
+            !morning.desired.sell_from_pack,
+            "the wake is a hold, not a spill"
+        );
+        assert!(
+            morning.desired.blocks.iter().all(|block| block.soc == 100),
+            "{:?}",
+            morning.desired.blocks
+        );
+
+        let night = tick_command(
+            &plan(vec![Action::Off]),
+            &observed(50.0),
+            &Directives::default(),
+            T0,
+            50.0,
+            CycleCeiling {
+                pct: 100.0,
+                duty_active: true,
+            },
+        );
+        assert!(
+            night.desired.sleep,
+            "a dark night still sleeps during the duty"
+        );
     }
 }

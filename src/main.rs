@@ -11,6 +11,7 @@ use solar_controller::{
     planner::{
         actor::{PLANNER_INTERVAL, PlannerActor, drive as planner_drive, horizon_params},
         actuator,
+        duty::FullChargeState,
         forecast::{ForecastSolar, Site},
         horizon::HorizonActor,
         price::OteClient,
@@ -150,10 +151,10 @@ async fn run(cfg: config::Config) -> anyhow::Result<()> {
     let meta = Arc::new(meta);
 
     let state_ref = StateActor::spawn(StateActor::default());
-    let directives_ref = DirectivesActor::spawn(DirectivesActor::new(
-        PathBuf::from(&cfg.directives_path),
-        state_ref.clone(),
-    )?);
+    let directives_path = PathBuf::from(&cfg.directives_path);
+    let full_charge_path = FullChargeState::state_path(&directives_path);
+    let directives_ref =
+        DirectivesActor::spawn(DirectivesActor::new(directives_path, state_ref.clone())?);
     let interval = Duration::from_secs(cfg.interval_secs);
     let bus_ref = BusActor::spawn(BusActor::new(
         LinkConfig {
@@ -196,6 +197,7 @@ async fn run(cfg: config::Config) -> anyhow::Result<()> {
         state_ref.clone(),
         directives_ref.clone(),
         Some(bus_ref.clone()),
+        full_charge_path,
     ));
     tokio::spawn(async move {
         if let Err(error) = planner_drive(planner, PLANNER_INTERVAL).await {

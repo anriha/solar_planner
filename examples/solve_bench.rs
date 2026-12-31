@@ -110,6 +110,7 @@ fn problem(slots: usize, action_step_kw: f64, energy_step_kwh: f64, soc: f64) ->
         slots: horizon,
         params,
         reserve: None,
+        duty: None,
     }
 }
 

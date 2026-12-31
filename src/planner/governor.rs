@@ -46,6 +46,11 @@ pub enum Govern {
 #[derive(Debug, Clone, Copy)]
 pub struct GovernorParams {
     pub soc_ceiling_pct: f64,
+    /// False while the full-charge duty is active: the spill holds the pack with a 0 W
+    /// discharge cap in `selling_first`, a mode in which the pack never charges. That is
+    /// right at the normal ceiling and wrong while the plant must be allowed to reach
+    /// BMS-full.
+    pub spill_enabled: bool,
 }
 
 /// Engage spill half a percent below the ceiling. A 60 s tick at the pack's charge rate
@@ -63,7 +68,7 @@ const SPILL_MARGIN_PCT: f64 = 0.5;
 /// hold charging past the ceiling, and there is no hold to stop when the unit is dark. The
 /// governor only overrides commands that would charge or hold at the ceiling.
 pub fn decide(soc_pct: f64, plan_leaves_ceiling: bool, p: &GovernorParams) -> Govern {
-    if soc_pct >= p.soc_ceiling_pct - SPILL_MARGIN_PCT && !plan_leaves_ceiling {
+    if p.spill_enabled && soc_pct >= p.soc_ceiling_pct - SPILL_MARGIN_PCT && !plan_leaves_ceiling {
         return Govern::Spill;
     }
     Govern::FollowPlan
@@ -76,6 +81,14 @@ mod tests {
     fn params() -> GovernorParams {
         GovernorParams {
             soc_ceiling_pct: 80.0,
+            spill_enabled: true,
+        }
+    }
+
+    fn duty_params() -> GovernorParams {
+        GovernorParams {
+            soc_ceiling_pct: 100.0,
+            spill_enabled: false,
         }
     }
 
@@ -99,9 +112,18 @@ mod tests {
         assert_eq!(decide(80.0, true, &params()), Govern::FollowPlan);
     }
 
-
     #[test]
     fn above_the_ceiling_a_hold_spills_to_stop_further_charge() {
         assert_eq!(decide(99.0, false, &params()), Govern::Spill);
+    }
+
+    #[test]
+    fn a_suppressed_spill_lets_a_hold_charge_to_bms_full() {
+        // While the duty is active the ceiling is 100 and the governor must not convert
+        // the hold to `selling_first` at 99.5 % (or at the normal ceiling): that is the
+        // mode in which the pack never charges.
+        assert_eq!(decide(99.5, false, &duty_params()), Govern::FollowPlan);
+        assert_eq!(decide(100.0, false, &duty_params()), Govern::FollowPlan);
+        assert_eq!(decide(80.0, false, &duty_params()), Govern::FollowPlan);
     }
 }

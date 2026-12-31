@@ -30,6 +30,7 @@ class SolarBridgeState:
     values: dict[str, float | str]
     directives: dict[str, Any]
     plan: dict[str, Any] | None = None
+    full_charge: dict[str, Any] | None = None
 
 
 class BridgeAuthError(Exception):
@@ -58,6 +59,7 @@ def _state_from(payload: dict, directives: dict) -> SolarBridgeState:
         values=payload["values"],
         directives=directives,
         plan=payload.get("plan"),
+        full_charge=payload.get("full_charge"),
     )
 
 
@@ -184,11 +186,12 @@ class BridgeHub:
                 if "plan" in data:  # a bridge old enough to still ride it on telemetry
                     self._plan = data["plan"]
                 self._state = SolarBridgeState(
-                    data["ts"],
-                    data["link_ok"],
-                    data["values"],
-                    data["directives"],
-                    self._plan,
+                    ts=data["ts"],
+                    link_ok=data["link_ok"],
+                    values=data["values"],
+                    directives=data["directives"],
+                    plan=self._plan,
+                    full_charge=data.get("full_charge"),
                 )
                 on_state(self._state)
             case "plan":
