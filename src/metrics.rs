@@ -308,6 +308,13 @@ pub fn render(state: &StatePayload, now: i64) -> String {
             "Age-scaled full-charge penalty applied this cycle, CZK; 0 when not active",
             duty.effective_penalty_czk,
         );
+        family(
+            &mut out,
+            "solar_full_charge_penalty_progress",
+            "gauge",
+            "Penalty progress toward three intervals (9 x base): 0 inactive, 1 at three intervals, can exceed 1",
+            duty.penalty_progress,
+        );
         if let Some(at) = duty.last_full_at {
             family(
                 &mut out,
@@ -877,8 +884,9 @@ mod tests {
             effective_ceiling_pct: 100.0,
             interval_days: 7.0,
             penalty_czk: 30.0,
-            effective_penalty_czk: 120.0,
-            last_full_at: Some(NOON - 14 * 86_400),
+            effective_penalty_czk: 270.0,
+            penalty_progress: 1.0,
+            last_full_at: Some(NOON - 21 * 86_400),
         });
         let text = render(&payload, NOON);
         assert_eq!(
@@ -899,11 +907,15 @@ mod tests {
         );
         assert_eq!(
             line(&text, "solar_full_charge_effective_penalty_czk"),
-            Some("solar_full_charge_effective_penalty_czk 120")
+            Some("solar_full_charge_effective_penalty_czk 270")
+        );
+        assert_eq!(
+            line(&text, "solar_full_charge_penalty_progress"),
+            Some("solar_full_charge_penalty_progress 1")
         );
         assert_eq!(
             line(&text, "solar_full_charge_age_seconds"),
-            Some("solar_full_charge_age_seconds 1209600")
+            Some("solar_full_charge_age_seconds 1814400")
         );
     }
 }

@@ -107,11 +107,35 @@ pub fn penalty_czk(
     base_penalty_czk * x * x
 }
 
+/// Progress of the age-scaled penalty toward the three-interval reference, as a fraction.
+///
+/// `P(age) / (9B) = (age / T)^2 / 9`: 0 while the duty is inactive, `1/9` at one interval,
+/// `4/9` at two, `1` at three, and above 1 for an older anchor. A missing anchor counts as
+/// three intervals, so it reads 1. A zero or non-finite base, or a disabled interval,
+/// yields 0. Not clamped: a gauge can cap the bar at 100 % while the raw value still shows
+/// how far past three intervals the anchor is.
+pub fn penalty_progress(
+    interval_days: f64,
+    base_penalty_czk: f64,
+    last_full_at: Option<i64>,
+    now: i64,
+) -> f64 {
+    if !due(interval_days, last_full_at, now) {
+        return 0.0;
+    }
+    let penalty = penalty_czk(interval_days, base_penalty_czk, last_full_at, now);
+    if penalty <= 0.0 || !base_penalty_czk.is_finite() || base_penalty_czk <= 0.0 {
+        return 0.0;
+    }
+    penalty / (9.0 * base_penalty_czk)
+}
+
 /// The duty's state for one planning cycle, projected to `/state`, metrics and HA.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FullChargeStatus {
     /// Due and not yet complete: the effective ceiling is 100 %, the governor spill is
-    /// suppressed and a planned sale is held while a 100 % observation awaits confirmation.
+    /// suppressed and a planned sale is held while a full observation is pending
+    /// confirmation, from the first SOC register at 100 % until both confirm.
     pub active: bool,
     /// The ceiling this cycle's solve and TOU targets used.
     pub effective_ceiling_pct: f64,
@@ -121,6 +145,10 @@ pub struct FullChargeStatus {
     pub penalty_czk: f64,
     /// Penalty applied to a not-topped terminal row this cycle, CZK; 0 when not active.
     pub effective_penalty_czk: f64,
+    /// Fraction of the three-interval penalty reference (9B) reached this cycle: 0 while
+    /// inactive, 1/9 at one interval, 4/9 at two, 1 at three (also the missing-anchor
+    /// value), above 1 when older. Not clamped; a zero base yields 0.
+    pub penalty_progress: f64,
     /// Unix seconds of the last telemetry observation at 100 %.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_full_at: Option<i64>,
@@ -242,5 +270,32 @@ mod tests {
         // Interval 0 is off; a zero base disables the hinge.
         assert_eq!(penalty_czk(0.0, b, Some(at(30.0)), now), 0.0);
         assert_eq!(penalty_czk(7.0, 0.0, Some(at(30.0)), now), 0.0);
+    }
+
+    #[test]
+    fn the_progress_is_zero_inactive_and_reaches_one_at_three_intervals() {
+        let now = 1_798_700_000;
+        let day = 86_400;
+        let b = 30.0;
+        let at = |age_days: f64| now - (age_days * day as f64) as i64;
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+
+        assert_eq!(penalty_progress(7.0, b, Some(at(6.99)), now), 0.0);
+        assert!(close(
+            penalty_progress(7.0, b, Some(at(7.0)), now),
+            1.0 / 9.0
+        ));
+        assert!(close(
+            penalty_progress(7.0, b, Some(at(14.0)), now),
+            4.0 / 9.0
+        ));
+        assert!(close(penalty_progress(7.0, b, Some(at(21.0)), now), 1.0));
+        assert!(close(penalty_progress(7.0, b, None, now), 1.0));
+        assert!(
+            penalty_progress(7.0, b, Some(at(28.0)), now) > 1.0,
+            "an older anchor keeps growing past the three-week reference"
+        );
+        assert_eq!(penalty_progress(0.0, b, Some(at(21.0)), now), 0.0);
+        assert_eq!(penalty_progress(7.0, 0.0, Some(at(21.0)), now), 0.0);
     }
 }

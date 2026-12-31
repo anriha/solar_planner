@@ -480,6 +480,10 @@ async fn the_duty_lifts_the_ceiling_and_reports_itself() {
         duty.effective_penalty_czk, 270.0,
         "a missing anchor counts as three intervals: 9 x 30 CZK"
     );
+    assert_eq!(
+        duty.penalty_progress, 1.0,
+        "a missing anchor reads as three intervals of penalty progress"
+    );
     assert_eq!(duty.last_full_at, None);
     assert!(
         !dir.path().join("full_charge.json").exists(),
@@ -693,6 +697,7 @@ async fn a_restart_keeps_the_anchor_and_does_not_repeat_the_top() {
     assert_eq!(duty.last_full_at, Some(T0 - 3600));
     assert_eq!(duty.effective_ceiling_pct, 80.0);
     assert_eq!(duty.effective_penalty_czk, 0.0);
+    assert_eq!(duty.penalty_progress, 0.0);
 }
 
 #[tokio::test]
@@ -735,6 +740,12 @@ async fn the_penalty_grows_with_the_age_of_the_anchor() {
     );
     assert_eq!(duty.last_full_at, Some(eight_days));
     assert_eq!(duty.effective_ceiling_pct, 100.0);
+    let expected_progress = (8.0_f64 / 7.0_f64).powi(2) / 9.0;
+    assert!(
+        (duty.penalty_progress - expected_progress).abs() < 1e-9,
+        "expected {expected_progress}, got {}",
+        duty.penalty_progress
+    );
 }
 
 #[tokio::test]

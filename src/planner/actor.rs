@@ -703,6 +703,12 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
             self.full_charge.last_full_at,
             now,
         );
+        let progress = duty::penalty_progress(
+            directives.full_charge_interval_days,
+            directives.full_charge_penalty_czk,
+            self.full_charge.last_full_at,
+            now,
+        );
         let ceiling_pct = if duty_active {
             FULL_SOC_PCT
         } else {
@@ -745,6 +751,7 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
                 interval_days: directives.full_charge_interval_days,
                 penalty_czk: directives.full_charge_penalty_czk,
                 effective_penalty_czk: if duty_active { penalty } else { 0.0 },
+                penalty_progress: progress,
                 last_full_at: self.full_charge.last_full_at,
             })))
             .send()

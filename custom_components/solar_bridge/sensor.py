@@ -160,7 +160,8 @@ class FullChargeSensor(CoordinatorEntity[DataUpdateCoordinator[Any]], SensorEnti
 
     The bridge lifts its effective ceiling to 100 % while the duty is due and holds a
     planned sale until the pack reports 100 %. The attributes carry when the last
-    confirmed 100 % was observed, which is the BMS re-anchor the duty exists for.
+    confirmed 100 % was observed, which is the BMS re-anchor the duty exists for, and
+    how far the age-scaled penalty has progressed toward the three-week reference.
     """
 
     _attr_has_entity_name = True
@@ -205,6 +206,7 @@ class FullChargeSensor(CoordinatorEntity[DataUpdateCoordinator[Any]], SensorEnti
             "interval_days": duty.get("interval_days"),
             "penalty_czk": duty.get("penalty_czk"),
             "effective_penalty_czk": duty.get("effective_penalty_czk"),
+            "penalty_progress": duty.get("penalty_progress"),
             "active": duty.get("active"),
         }
 
