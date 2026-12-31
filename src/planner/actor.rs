@@ -237,6 +237,18 @@ fn number(values: &BTreeMap<String, Value>, name: &str) -> Option<f64> {
     }
 }
 
+/// True when a fresh snapshot reports full on either SOC register.
+///
+/// The anchor itself waits for both registers through the confirmation window, but a
+/// planned sale must not start the moment the first one flips: the DP starts from
+/// `battery_soc` and would treat the pack as topped while `bms_soc` still lags.
+fn full_on_either_register(payload: &StatePayload) -> bool {
+    payload.link_ok
+        && ["battery_soc", "bms_soc"]
+            .into_iter()
+            .any(|name| number(&payload.values, name).is_some_and(|v| v >= FULL_SOC_PCT))
+}
+
 /// What one tick decided to write, plus why a planned sleep was overridden.
 struct TickCommand {
     desired: actuator::Desired,
@@ -246,7 +258,8 @@ struct TickCommand {
     /// every other message the planner writes.
     pv_veto_w: Option<f64>,
     /// True when the full-charge duty turned a planned sale from the pack into a hold while
-    /// a 100 % observation was awaiting its confirmation.
+    /// a 100 % observation was awaiting its confirmation or one SOC register already read
+    /// full.
     duty_held_sale: bool,
 }
 
@@ -257,9 +270,10 @@ struct TickCommand {
 struct CycleCeiling {
     pct: f64,
     duty_active: bool,
-    /// A fresh 100 % observation is being held until the 60 s confirmation completes. Only
-    /// then does a planned sale have to wait; before the pack is full the growing penalty,
-    /// not the actuator, decides whether selling down to buy back later is worth it.
+    /// A 100 % observation on at least one SOC register is being held until both registers
+    /// have read 100 % for the 60 s confirmation. Only then does a planned sale have to
+    /// wait; before the pack is full the growing penalty, not the actuator, decides whether
+    /// selling down to buy back later is worth it.
     confirming: bool,
 }
 
@@ -282,10 +296,12 @@ struct CycleCeiling {
 /// override, and the gap between the two is a plan-vs-actual deviation for the ledger.
 ///
 /// 3. **The full-charge duty** (while active and a 100 % observation is awaiting the 60 s
-///    confirmation) holds a planned sale from the pack so the two 60 s samples cannot be
-///    split by a sale. Before the pack is full the planned sale is followed: the age-scaled
-///    penalty, not a hard hold, decides whether selling down and buying back later is worth
-///    it. The governor's spill is already off through the policy argument.
+///    confirmation, or either SOC register already reads 100 %) holds a planned sale from
+///    the pack so the two 60 s samples cannot be split by a sale and a lagging BMS reading
+///    cannot be sold out from under the anchor. Before the pack is full the planned sale
+///    is followed: the age-scaled penalty, not a hard hold, decides whether selling down
+///    and buying back later is worth it. The governor's spill is already off through the
+///    policy argument.
 fn tick_command(
     plan: &Plan,
     observed: &BTreeMap<String, Value>,
@@ -414,7 +430,10 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
     /// Returns true when this cycle wrote `last_full_at`. Completion is deliberately
     /// stricter than the DP's planning flag: both SOC registers must read 100 %, the
     /// observation must hold across at least [`FULL_CHARGE_CONFIRM_SECS`], and the charge
-    /// must have tapered. A stale link never counts.
+    /// must have tapered. A stale link never counts. The sale hold is broader than this
+    /// gate: it starts as soon as either register reads 100 % (see
+    /// [`full_on_either_register`]) so a lagging BMS reading cannot be sold out from under
+    /// the confirmation.
     fn observe_full(&mut self, payload: &StatePayload, now: i64, interval_days: f64) -> bool {
         let full = payload.link_ok
             && number(&payload.values, "battery_soc").is_some_and(|v| v >= FULL_SOC_PCT)
@@ -557,7 +576,7 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
         self.pv_veto = command.pv_veto_w.is_some();
         if command.duty_held_sale && !self.duty_held {
             eprintln!(
-                "[planner] duty active: planned sale from the pack held while the 100 % observation awaits confirmation"
+                "[planner] duty active: planned sale from the pack held until both SOC registers confirm 100 %"
             );
         }
         self.duty_held = command.duty_held_sale;
@@ -689,7 +708,11 @@ impl<P: PriceSource, F: PvSource> PlannerActor<P, F> {
         } else {
             directives.soc_ceiling.get()
         };
-        let confirming = duty_active && self.full_since.is_some() && !self.full_latched;
+        // The DP starts from `battery_soc`, so it treats the pack as topped the moment that
+        // register reads 100 %. Hold any planned sale from then until both registers have
+        // completed the confirmation; a lagging `bms_soc` must not be sold out from under
+        // the anchor.
+        let confirming = duty_active && !self.full_latched && full_on_either_register(&payload);
         let ceiling = CycleCeiling {
             pct: ceiling_pct,
             duty_active,
@@ -953,6 +976,39 @@ mod tests {
             ("pv1_power".to_string(), Value::Number(pv_w)),
             ("pv2_power".to_string(), Value::Number(0.0)),
         ])
+    }
+
+    fn payload_with_socs(link_ok: bool, battery_soc: f64, bms_soc: f64) -> StatePayload {
+        StatePayload {
+            ts: 0,
+            link_ok,
+            values: BTreeMap::from([
+                ("battery_soc".to_string(), Value::Number(battery_soc)),
+                ("bms_soc".to_string(), Value::Number(bms_soc)),
+            ]),
+            plan: None,
+            full_charge: None,
+        }
+    }
+
+    #[test]
+    fn either_soc_register_at_100_counts_as_a_full_observation() {
+        assert!(full_on_either_register(&payload_with_socs(
+            true, 100.0, 99.0
+        )));
+        assert!(full_on_either_register(&payload_with_socs(
+            true, 99.0, 100.0
+        )));
+        assert!(full_on_either_register(&payload_with_socs(
+            true, 100.0, 100.0
+        )));
+        assert!(!full_on_either_register(&payload_with_socs(
+            true, 99.0, 99.0
+        )));
+        assert!(
+            !full_on_either_register(&payload_with_socs(false, 100.0, 100.0)),
+            "a stale link cannot trigger a hold"
+        );
     }
 
     // Each case removes exactly one of the two reasons a write may happen, so a guard that
